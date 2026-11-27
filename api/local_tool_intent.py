@@ -64,6 +64,10 @@ def local_tool_followup(pending, reply):
     """Only a requested parameter can continue authority from an older turn."""
     from agent_planner import is_single_information_request
     from query_router import route_by_rules, QueryStrategy
+    slot = pending.get('expected_input','parameters')
+    if slot == 'literal_text':
+        from local_tools_skill import quoted_literal
+        return quoted_literal(reply) is not None
     text = command_text(reply).strip()
     if (permitted_local_operations(reply) or directory_summary_chat_request(reply)
             or requests_unsupported_file_change(reply)):
@@ -71,7 +75,6 @@ def local_tool_followup(pending, reply):
     route = route_by_rules(reply)
     if route and route.strategy == QueryStrategy.GENERAL_CHAT:
         return False
-    slot = pending.get('expected_input','parameters')
     if slot == 'content_request':
         return bool(text)  # Here a question is explicitly requested document content.
     if is_single_information_request(reply) or '?' in text or re.match(r'^(?:как|расскажи|объясни)\b',text):
@@ -175,9 +178,11 @@ def summary_directory_reference(question):
 def directory_summary_chat_request(question):
     """A corpus overview returned in chat, never authorization to save a file."""
     from source_grounding import requests_document_library
+    from workspace_intent import directory_inventory_target
     question = repeated_user_request(question)
     text = command_text(question).strip()
-    if (permitted_local_operations(question) or requests_unsupported_file_change(question)
+    if (directory_inventory_target(question) is not None
+            or permitted_local_operations(question) or requests_unsupported_file_change(question)
             or requests_document_library(question)
             or re.match(r'^(?:как\b|(?:объясни|расскажи)\s*[, :]*\s*как\b|что\s+такое\b|how\b)', text)):
         return False
@@ -193,7 +198,7 @@ def directory_summary_chat_request(question):
     overview = (r'\b(?:перескажи(?:те)?|пересказать|расскажи(?:те)?|рассказать|опиши(?:те)?|описать)\b|'
                 r'\b(?:составь(?:те)?|напиши(?:те)?|подготовь(?:те)?|сделай(?:те)?|дай(?:те)?|нужен|нужна|хочу)\s+'
                 r'(?:(?:кратк\w*|общ\w*|подробн\w*)\s+){0,2}(?:пересказ|обзор|сводк\w*|резюме)\b|'
-                r'\bо\s+ч[её]м\b|\bчто\s+(?:внутри|содержится|написано)\b')
+                r'\bо\s+ч[её]м\b|\bчто\s+(?:содержится|написано)\b')
     return bool(group and _positive_request(text, overview))
 
 
@@ -260,6 +265,29 @@ def resolve_local_intent(question, inputs, catalog):
     allowed = allowed_local_operations(question, inputs)
     if not allowed:
         return None
+    # Only fill a deterministic active-document conversion. Other free-form
+    # parameters stay with the existing resolver; semantic scores grant no rights.
+    visible = command_text(question)
+    if ('convert_document' in allowed and inputs.get('_workspace_active_file')
+            # Only bounded grammatical words may remain: an unknown name,
+            # destination, page range, content change or second action needs
+            # the original free-parameter resolver, even at high similarity.
+            and not re.sub(r'\b(?:'+FORMATS+r'|мне|нам|нужна|нужен|нужно|нужны|хочу|получить|'
+                           r'пожалуйста|сделай|сделайте|копия|копию|копии|этот|этого|этой|'
+                           r'данный|данного|текущий|текущего|активный|активного|файл|файла|'
+                           r'документ|документа|в|формат|формате|сначала|предпросмотр|предварительно)\b|'
+                           r'[\s,.!?;:—–-]', '', question, flags=re.I)
+            and len(_FORMAT.findall(visible)) == 1
+            and re.search(r'\bкопи\w*\b', visible, re.I)
+            and re.search(r'\b(?:этот|этого|этой|данный|данного|текущ\w*|активн\w*)\s+(?:файл\w*|документ\w*)\b', visible, re.I)
+            and not re.search(r'\.[a-zA-Z0-9]{1,10}\b|[«»"`]|\b(?:затем|потом|после\s+этого|'
+                              r'открой\w*|прочитай\w*|замени\w*|запусти\w*|не|not|never|then|open|read|run)\b', question, re.I)):
+        from cpu_router import classify
+        intent = classify(question, 'local_tool_slots')
+        if intent and intent.label == 'convert':
+            return LocalToolIntent(operation='convert_document', source_ref=inputs['_workspace_active_file'],
+                path='', content_mode='literal', content_request='', text='', old='', new='', query='',
+                start=1, end=1, confidence=intent.similarity)
     response = model_runtime.get_llm_provider().structured_generate(
         messages=[{'role':'system','content':
             'Выбери конкретный инструмент для цели пользователя. Обычная просьба и косвенная '

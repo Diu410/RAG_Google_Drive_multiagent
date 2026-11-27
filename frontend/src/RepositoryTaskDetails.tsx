@@ -3,6 +3,20 @@ import {api} from './api';
 import type {Action} from './assistant';
 
 const labels: Record<string,string> = {
+  LOCAL_SYSTEM:'Системные ресурсы', LOCAL_PROCESSES:'Список процессов', LOCAL_STAT:'Метаданные файла',
+  LOCAL_SYMBOLS:'Структура Python', REPOSITORY_SYMBOLS:'Структура Python', LOCAL_WATCH:'Ожидание файла',
+  LOCAL_CHECKS:'Каталог проверок', LOCAL_TERMINAL:'Открытие терминала', LOCAL_FOLDER:'Открытие папки', LOCAL_APP:'Запуск приложения',
+  LOCAL_BROWSER:'Открытие адреса', LOCAL_WEB:'Поиск в браузере', LOCAL_HTML:'Снимок HTML',
+  LOCAL_DIAGNOSE:'Диагностика нагрузки', LOCAL_APPS:'Установленные приложения',
+  LOCAL_INSTALLED_APP:'Открытие приложения', LOCAL_APP_FOLDER:'Открытие папки в редакторе',
+  LOCAL_WINDOWS:'Открытые окна', LOCAL_FOCUS:'Переключение на окно', LOCAL_CLOSE_WINDOW:'Запрос закрыть окно',
+  LOCAL_DUPLICATES:'Поиск дубликатов', LOCAL_PREPARE_MOVE:'Предпросмотр переноса',
+  LOCAL_PREPARE_RENAME:'Предпросмотр переименования', LOCAL_APPLY_MOVE:'Перенос файлов',
+  LOCAL_UNDO_MOVE:'Отмена переноса', LOCAL_BACKGROUND_BUILD:'Сборка в фоне',
+  LOCAL_WATCH_PDF:'Наблюдение за папкой', LOCAL_JOBS:'Список фоновых задач', LOCAL_JOB_LOG:'Вывод фоновой сборки',
+  LOCAL_STOP_BUILD:'Остановка сборки', LOCAL_STOP_WATCH:'Остановка наблюдения',
+  LOCAL_PDF_STATUS:'Проверка новых PDF', LOCAL_SYSTEM_ADVICE:'Совет по системному замеру',
+  SELECT_DESKTOP_TOOL:'Выбор инструмента моделью', LOCAL_DEFAULT_BROWSER:'Открытие браузера по умолчанию',
   INSPECT_REPOSITORY:'Обзор проекта', READ_PROJECT_RULES:'Правила проекта',
   REPOSITORY_READ:'Чтение файла', REPOSITORY_SEARCH:'Поиск', REPOSITORY_SKILL:'Навык',
   REPOSITORY_EDIT:'Правка файла', REPOSITORY_WRITE:'Новый файл', REPOSITORY_CHECK:'Проверка проекта',
@@ -66,7 +80,8 @@ export function RepositoryTaskDetails({taskId}:{taskId:string}) {
         {typeof data.diff==='string'&&data.diff&&<pre>{data.diff}</pre>}
         {action.action_type==='REPOSITORY_CHECK'&&<>
           <p>{String(data.check||'')} · {data.passed?'Пройдена':'Не пройдена'} · код выхода {String(data.exit_code??'—')}
-            {data.timed_out===true&&' · лимит времени'}{data.truncated===true&&' · вывод сокращён'}</p>
+            {data.timed_out===true&&' · лимит времени'}{data.truncated===true&&' · вывод сокращён'}
+            {data.output_complete===false&&' · поток вывода не завершился'}</p>
           {typeof data.output==='string'&&<pre>{data.output}</pre>}
         </>}
       </div>;

@@ -75,12 +75,12 @@ def _statements(answer, sources):
         offset += len(part)
         presentation = (not text or text in {'```', '---', '***'}
             or text.startswith('```')
-            or re.fullmatch(r'[*#\s]*(?:[^.!?\n]+:)\s*[*\s]*', text)
+            or re.fullmatch(r'[*#\s]*(?:Источник(?:и)?|Использованные файлы|Sources?|Used files)\s*:\s*[*\s]*', text, re.I)
             or text.strip(' \t\r\n*`-.') in paths)
         footer_path = re.sub(r'^[*\s]*(?:файл|file)\s+', '', text, flags=re.I).strip(' \t\r\n*`-.')
         if footer_path in paths:
             presentation = True
-        footer = re.fullmatch(r'[*\s]*(?:Источники|Использованные файлы|Sources|Used files)\s*:\s*(.+)',text,re.I)
+        footer = re.fullmatch(r'[*\s]*(?:Источник(?:и)?|Использованные файлы|Sources?|Used files)\s*:\s*(.+)',text,re.I)
         if footer and paths:
             # A footer may list only actual selected paths. A sentence about
             # the subject after the label must still undergo factual review.
@@ -351,7 +351,15 @@ def _audit_claims(client, question, claims, sources, model, statements, details)
             for _, claim in group[len(outcomes):]:
                 claim.status = 'UNAVAILABLE'
                 claim.note = warning
+        finally:
+            for failure in auditor.batch_failures:
+                details.setdefault('audit_batch_failures', []).append({**failure,
+                    'statement_ids': [group[index][0] for index in failure['claim_indexes']]})
         for (key, claim), (supported, comparison) in zip(group, outcomes):
+            from verifier_shadow import observe
+            shadow = observe(claim, sources, supported, key)
+            if shadow is not None:
+                details.setdefault('verifier_shadow', []).append({'statement_id': key, **shadow})
             details.setdefault('evidence_audits', []).append({
                 'statement_id': key, 'supported': supported,
                 'text': claim.text, 'source_chunk_ids': claim.source_chunk_ids,
@@ -410,7 +418,9 @@ def review_answer(question, answer, results, strategy, model, *, client=None):
             'checked_answer': answer, 'review_mode': 'CONTEXTUAL', 'review_details': details})
         return answer, result
     details['reviewed_source_count'] = len(kept)
-    _audit_claims(client, question, claims, results, model, statements, details)
+    from verifier_native import audit_initial
+    if not audit_initial(client, question, claims, results, model, statements, details, _audit_claims):
+        _audit_claims(client, question, claims, results, model, statements, details)
     rejected = {row['statement_id']: {
         'status': 'UNSUPPORTED', 'reason': claims[row['statement_id']].note,
         'audit_supported': row['supported'], 'comparison': row['comparison']}
@@ -511,7 +521,22 @@ def review_answer(question, answer, results, strategy, model, *, client=None):
                    if c.status != 'UNAVAILABLE']
     status = ('UNAVAILABLE' if any(c.status == 'UNAVAILABLE' for c in ordered) else
               _aggregate_status(assessments, VerificationStatus.INSUFFICIENT_INFORMATION).value)
+    # Factual support and answering the question are independent axes. Keep
+    # every claim's truth assessment; never present only irrelevant facts as a
+    # fully supported answer. Technical failures retain precedence.
+    relevant = sum(c.relevant_to_question for c in ordered)
+    details['answer_relevance'] = {'relevant_count': relevant, 'claim_count': len(ordered)}
+    if status != 'UNAVAILABLE' and not relevant:
+        status = 'INSUFFICIENT_INFORMATION'
+    elif status == 'SUPPORTED' and relevant < len(ordered):
+        status = 'PARTIALLY_SUPPORTED'
     warnings = []
+    if details.get('native_verifier'):
+        warnings.append(details['native_verifier']['notice'])
+    if not relevant:
+        warnings.append('Проверенные утверждения не отвечают на текущий вопрос; подтверждение фактов не означает, что ответ найден.')
+    elif relevant < len(ordered):
+        warnings.append('Часть утверждений не относится к текущему вопросу; их опора в источниках оценивается отдельно.')
     if any(c.status in {'UNSUPPORTED', 'CONFLICTING'} for c in ordered):
         warnings.append('Ответ сохранён с замечаниями: часть утверждений не подтверждена или противоречит источникам. См. детали проверки.')
     elif any(c.basis == 'INFERENCE' for c in ordered):

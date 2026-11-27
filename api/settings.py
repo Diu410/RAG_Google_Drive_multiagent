@@ -9,10 +9,16 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 load_dotenv(DATA_DIR / '.env')
 if DATA_DIR != API_DIR:
     load_dotenv(API_DIR / '.env')
-DEFAULT_CHAT_MODEL = os.getenv('LLAMA_DEFAULT_PROFILE', 'BALANCED')
+DEFAULT_CHAT_MODEL = os.getenv('LLAMA_DEFAULT_PROFILE', 'FAST')
+MAX_MODEL_CALLS_PER_TASK = max(1, int(os.getenv('LLAMA_MAX_CALLS_PER_TASK', '128')))
 DB_PATH = os.getenv('RAG_DB_PATH', str(DATA_DIR / 'rag_app.db'))
 CHROMA_PATH = os.getenv('CHROMA_PATH', str(DATA_DIR / 'chroma_db'))
 WORKSPACE_TEXT_INDEX_ENABLED = os.getenv('WORKSPACE_TEXT_INDEX_ENABLED', 'true').lower() == 'true'
+VERIFIER_SHADOW_ENABLED = os.getenv('VERIFIER_SHADOW_ENABLED', 'false').lower() == 'true'
+_shadow_path = Path(os.getenv('VERIFIER_SHADOW_MODEL_DIR', 'models/evidence-verifier-492'))
+VERIFIER_SHADOW_MODEL_DIR = (_shadow_path if _shadow_path.is_absolute() else DATA_DIR / _shadow_path).resolve()
+_native_verifier_path = Path(os.getenv('VERIFIER_NATIVE_MODEL_DIR', 'models/evidence-verifier-492-gguf'))
+VERIFIER_NATIVE_MODEL_DIR = (_native_verifier_path if _native_verifier_path.is_absolute() else DATA_DIR / _native_verifier_path).resolve()
 # Extracted UTF-8 payload per workspace, not a hard cap on SQLite file size.
 WORKSPACE_TEXT_INDEX_MAX_BYTES = int(os.getenv('WORKSPACE_TEXT_INDEX_MAX_BYTES', str(64 * 1024 * 1024)))
 MAX_UPLOAD_BYTES = int(os.getenv('MAX_UPLOAD_BYTES', str(200 * 1024 * 1024)))

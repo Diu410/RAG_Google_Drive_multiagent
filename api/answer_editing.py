@@ -1,6 +1,7 @@
 """Internal source-bound editing; only its final text reaches verification."""
 import asyncio
 import json
+import os
 import re
 from dataclasses import replace
 
@@ -142,9 +143,15 @@ async def _edit_contract_answer(question, draft, context, model, execution, max_
     result = {'draft':draft,'edited':'','enhanced':[],'final':draft}
     profile = get_profile(model)
     scope = current_scope.get()
-    reserve = max(20,profile.request_seconds*.35)
-    if scope and scope.remaining_seconds() is not None and scope.remaining_seconds()<=reserve+5:return result
     spans = _statements(draft,[])
+    provider = model_runtime.get_llm_provider()
+    from workload_budget import review_reserve
+    estimator = getattr(provider, 'estimate_generation_seconds', None)
+    seconds = estimator('VERIFY_RESPONSE') if callable(estimator) else 8
+    if not isinstance(seconds, (int, float)):
+        seconds = 8
+    reserve = review_reserve(len(spans), seconds)
+    if scope and scope.remaining_seconds() is not None and scope.remaining_seconds()<=reserve+5:return result
     if not spans:return result
     schema = {'type':'object','additionalProperties':False,'required':['edits'],'properties':{
         'edits':{'type':'array','maxItems':len(spans),'items':{
@@ -167,8 +174,11 @@ async def _edit_contract_answer(question, draft, context, model, execution, max_
                 provider = model_runtime.get_llm_provider()
                 limit = min(profile.max_tokens,max_output_tokens or 1000)
                 rows, batches = [], []
+                calls = 0
+                max_calls = max(1, int(os.getenv('ANSWER_EDIT_MAX_CALLS', '4')))
 
                 async def edit_batch(keys):
+                    nonlocal calls
                     if editing_scope:editing_scope.check_deadline()
                     visible = spans
                     if len(keys)<len(spans):
@@ -198,6 +208,9 @@ async def _edit_contract_answer(question, draft, context, model, execution, max_
                     batch_schema['properties']['edits']['maxItems'] = len(keys)
                     batch_schema['properties']['edits']['items']['properties']['id']['enum'] = keys
                     try:
+                        if calls >= max_calls:
+                            raise ProviderError('Исчерпан бюджет редакторских вызовов; сохранён черновик.')
+                        calls += 1
                         response = await asyncio.to_thread(provider.structured_generate,
                             messages=messages,schema=batch_schema,profile=model,thinking=False,temperature=0,max_tokens=output)
                         if getattr(getattr(response,'metrics',None),'finish_reason',None)=='length':

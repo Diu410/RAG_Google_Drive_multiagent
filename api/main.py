@@ -56,7 +56,10 @@ async def lifespan(app: FastAPI):
         await start_model_services()
         yield
     finally:
-        await stop_model_services()
+        try:
+            await local_environment.jobs.close()
+        finally:
+            await stop_model_services()
 
 
 app = FastAPI(title="Фортуна", lifespan=lifespan)
@@ -129,6 +132,10 @@ async def start_model_services():
 
 
 async def stop_model_services():
+    from verifier_native import close as close_native_verifier
+    await asyncio.to_thread(close_native_verifier)
+    from verifier_shadow import close as close_verifier_shadow
+    await asyncio.to_thread(close_verifier_shadow)
     global embedding_migration_task
     if embedding_migration_task:
         embedding_migration_task.cancel()
@@ -152,8 +159,10 @@ async def model_status():
     from model_profiles import PROFILES, get_profile
     from chat_model_selection import selection_status
     status = await asyncio.to_thread(get_llm_provider().health)
+    message = ('Основная модель загрузится при следующем обращении' if status.get('state') == 'paused' else
+               'Модель готова' if status['ready'] else status.get('error') or 'Запуск модели...')
     return {**status, **selection_status(), 'profiles': list(PROFILES), 'default_profile': get_profile().name,
-            'message': 'Модель готова' if status['ready'] else status.get('error') or 'Запуск модели...'}
+            'message': message}
 
 
 from pydantic import BaseModel
@@ -184,6 +193,16 @@ async def cancel_task(task_id: str):
 async def active_tasks():
     return await asyncio.to_thread(lambda: [assistant_core.repository.get_task(task_id)
                                            for task_id in list(assistant_core.active_tasks)])
+
+
+@app.get('/api/local-jobs')
+async def list_local_jobs():
+    return {'jobs': local_environment.jobs.list()}
+
+
+@app.post('/api/local-jobs/{job_id}/cancel')
+async def cancel_local_job(job_id: str):
+    return {'cancelled': local_environment.jobs.cancel(job_id)}
 
 
 @app.get("/assistant/tasks/{task_id}")
@@ -534,20 +553,8 @@ async def upload_document(file: UploadFile = File(...)):
         await file.close()
 
 
-# Optional browser preview for developers only. Desktop production loads the
-# bundled React assets directly from Tauri and exposes FastAPI as API-only.
-if os.getenv("KONTUR_DESKTOP") != "1":
-    from fastapi.staticfiles import StaticFiles
-    from fastapi.responses import FileResponse
-    _frontend = API_DIR.parent / 'frontend' / 'dist'
-    if (_frontend / 'assets').is_dir():
-        app.mount('/assets', StaticFiles(directory=str(_frontend / 'assets')), name='frontend-assets')
-
-    @app.get('/', include_in_schema=False)
-    def frontend_index():
-        if not (_frontend / 'index.html').is_file():
-            raise HTTPException(503, 'Build frontend with npm run build in frontend/')
-        return FileResponse(_frontend / 'index.html')
+# The interface is bundled/loaded by Tauri only. This server is API-only in
+# both development and production; it never mounts frontend files.
 
 
 @app.post("/upload-gdrive")
@@ -719,7 +726,7 @@ from assistant_core import AssistantCore
 from assistant_models import AssistantError
 from assistant_repository import AssistantRepository
 from agent_planner import LLMAgentPlanner
-from repository_agent import RepositoryAgentSkill
+from local_environment import LocalEnvironment
 from knowledge_skill import KnowledgeSkill, KnowledgeServices
 from fastapi.responses import JSONResponse
 
@@ -728,6 +735,7 @@ assistant_repository = AssistantRepository()
 # Re-run the idempotent workspace migration to add their workspace link on
 # databases that did not have Assistant Core yet when this module was imported.
 workspace_repository.migrate()
+local_environment = LocalEnvironment(filesystem_provider, repository_tools, documents=workspace_documents)
 assistant_core = AssistantCore(
     assistant_repository,
     KnowledgeSkill(KnowledgeServices(
@@ -742,7 +750,7 @@ assistant_core = AssistantCore(
     save_history=lambda *a: insert_application_logs(*a),
     workspace_skill=WorkspaceSkill(filesystem_provider, vector_indexer=workspace_vector_index),
     local_tools_skill=local_tools_skill,
-    repository_agent_skill=RepositoryAgentSkill(filesystem_provider),
+    local_environment=local_environment,
     history_loader=lambda session_id: get_chat_history(session_id),
     conversation_resolver=ConversationResolver(),
     agent_planner=LLMAgentPlanner(),

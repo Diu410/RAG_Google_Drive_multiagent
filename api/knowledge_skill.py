@@ -45,7 +45,7 @@ def _instant_reply(question: str) -> str | None:
 
 class KnowledgeSkill:
     name = 'knowledge'
-    description = 'Answer using the existing local RAG / GraphRAG pipeline.'
+    description = 'Answer general questions or use the local RAG / GraphRAG pipeline for document requests.'
     input_schema = QueryInput.model_json_schema()
     permissions = ('knowledge:read', 'model:inference')
 
@@ -61,15 +61,17 @@ class KnowledgeSkill:
         from answer_contract import current_contract
         contract = current_contract.get()
         async with execution.action('ROUTE_QUERY') as action:
-            route = (RouteDecision(strategy=QueryStrategy.GENERAL_CHAT, confidence=1.0)
-                     if inputs.get('_history_recall') and asks_history_question(query_input.question) else
-                     RouteDecision(strategy=QueryStrategy.GRAPH_QUERY, confidence=1.0)
-                      if inputs.get('_graph_focus') else
-                     (route_by_rules(retrieval_question) or RouteDecision(strategy=QueryStrategy.DOCUMENT_QA,confidence=1))
-                      if contract and contract.source=='LIBRARY' else
-                       await asyncio.to_thread(self.services.route, retrieval_question, model))
-            if contract and contract.source == 'LIBRARY' and route.strategy == QueryStrategy.GENERAL_CHAT:
-                route = RouteDecision(strategy=QueryStrategy.DOCUMENT_QA,confidence=1)
+            if inputs.get('_graph_focus'):
+                route = RouteDecision(strategy=QueryStrategy.GRAPH_QUERY, confidence=1.0)
+            elif (contract and contract.source == 'CONVERSATION') or (
+                    inputs.get('_history_recall') and asks_history_question(query_input.question)):
+                route = RouteDecision(strategy=QueryStrategy.GENERAL_CHAT, confidence=1.0)
+            elif contract and contract.source == 'LIBRARY':
+                route = route_by_rules(retrieval_question)
+                if not route or route.strategy == QueryStrategy.GENERAL_CHAT:
+                    route = RouteDecision(strategy=QueryStrategy.DOCUMENT_QA, confidence=1.0)
+            else:
+                route = await asyncio.to_thread(self.services.route, retrieval_question, model)
             action.output = {'strategy': route.strategy.value}
         plan = retrieval_plan(
             route, query_input.search_mode.value if query_input.search_mode is not None else None
@@ -89,6 +91,8 @@ class KnowledgeSkill:
         result = ({"final": answer or "", "context": "", "strategy": route.strategy.value}
                   if route.strategy == QueryStrategy.GENERAL_CHAT else None)
         if result is None:
+            from task_policy import ensure_answer_policy
+            await ensure_answer_policy(execution, model)
             async with execution.action('RAG_PIPELINE', {'search_mode': plan.mode, 'use_graph': use_graph,
                                                        'automatic_graph': True}) as action:
                 focus_arguments = {'graph_focus': inputs['_graph_focus']} if inputs.get('_graph_focus') else {}
@@ -121,6 +125,12 @@ class KnowledgeSkill:
                                                         for source in result['results']),
                                  'graph_source_count': sum('semantic_graph' in source.get('found_by', [])
                                                            for source in result['results'])}
+        from answer_publication import preserve_answer
+        from answer_review import contextual_review_enabled
+        contextual = contextual_review_enabled()
+        draft_answer = result.get('draft', result['final'])
+        if result.get('results'):
+            preserve_answer(execution, query_input.question, {'draft': draft_answer, **result}, contextual=contextual)
         if query_input.use_multi_agent and not query_input.live_mode and result.get('results'):
             from answer_editing import edit_sourced_answer
             editing_context = '\n\n'.join(
@@ -128,6 +138,7 @@ class KnowledgeSkill:
                 f"chunk: {source.get('chunk_id', '')}]\n{source.get('text', '')}" for source in result['results'])
             revised = await edit_sourced_answer(query_input.question, result['final'], editing_context, model, execution)
             result.update(revised)
+            preserve_answer(execution, query_input.question, {'draft': draft_answer, **result}, contextual=contextual)
         verification = None
         if not query_input.live_mode and route.strategy != QueryStrategy.GENERAL_CHAT and result.get("results"):
             draft = result['final']
@@ -145,4 +156,5 @@ class KnowledgeSkill:
             if result['final'] != draft:
                 result.setdefault('draft', draft)
         result["verification"] = verification
+        preserve_answer(execution, query_input.question, {'draft': draft_answer, **result}, contextual=contextual)
         return ToolResult(success=True, tool=self.name, summary="Knowledge query completed", data=result)

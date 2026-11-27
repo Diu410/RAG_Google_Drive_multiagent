@@ -176,6 +176,27 @@ class AssistantRepository:
                     continue
         return None
 
+    def last_system_observation(self, session_id, workspace_id, current_task_id):
+        """Allow an elliptical follow-up only after the immediately preceding turn."""
+        with closing(self.connection_factory()) as conn:
+            row = conn.execute('''SELECT t.user_input,a.action_type,a.input,a.output FROM assistant_tasks t
+                JOIN assistant_actions a ON a.task_id=t.id
+                WHERE t.id=(SELECT id FROM assistant_tasks WHERE session_id=? AND id<>?
+                             ORDER BY created_at DESC,rowid DESC LIMIT 1)
+                AND t.status='COMPLETED' AND a.status='COMPLETED'
+                AND a.action_type IN ('LOCAL_SYSTEM','LOCAL_DIAGNOSE')
+                ORDER BY a.rowid DESC LIMIT 1''', (session_id, current_task_id)).fetchone()
+        if not row:
+            return None
+        try:
+            inputs, output = json.loads(row['input']), json.loads(row['output'])
+            data = output.get('data')
+            if inputs.get('workspace_id') == workspace_id and isinstance(data, dict):
+                return {'question': row['user_input'], 'kind': row['action_type'], 'measurement': data}
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return None
+
     def save_pending_plan(self, session_id, state):
         with closing(self.connection_factory()) as conn, conn:
             conn.execute('''INSERT INTO assistant_pending_plans(session_id,state,updated_at) VALUES(?,?,?)
@@ -225,6 +246,10 @@ class AssistantRepository:
         return None
 
     def last_answer_topic(self, session_id, workspace_id, source_scope):
+        return self.last_workspace_contract(session_id, workspace_id, source_scope).get('topic', '')
+
+    def last_workspace_contract(self, session_id, workspace_id, source_scope):
+        from query_router import QueryStrategy, route_by_rules
         from workspace_source_scope import WorkspaceSourceScope
         def key(value):
             return WorkspaceSourceScope.model_validate(value).fingerprint() if value is not None else None
@@ -234,12 +259,20 @@ class AssistantRepository:
         for row in rows:
             contract = json.loads(row['metadata']).get('answer_contract',{})
             if not contract:continue
-            if contract.get('workspace_id') != workspace_id:return ''
-            if key(contract.get('source_scope')) != key(source_scope):return ''
-            if contract.get('source') == 'WORKSPACE' and contract.get('topic'):
-                return contract['topic']
-            if contract.get('source') not in {'CONVERSATION','EXECUTION'}:return ''
-        return ''
+            if contract.get('workspace_id') != workspace_id:
+                break
+            if key(contract.get('source_scope')) != key(source_scope):
+                break
+            if contract.get('source') == 'WORKSPACE':
+                return contract
+            if contract.get('source') == 'EXECUTION':
+                continue
+            if contract.get('source') == 'CONVERSATION':
+                route = route_by_rules(contract.get('question', ''))
+                if route and route.strategy == QueryStrategy.GENERAL_CHAT:
+                    continue
+            break
+        return {}
 
     def clear_pending_plan(self, session_id):
         with closing(self.connection_factory()) as conn, conn:

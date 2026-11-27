@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "identifier": "local.kontur.rag",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run desktop:ui",
     "devUrl": "http://127.0.0.1:5173",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"

@@ -1,6 +1,7 @@
 """Bounded, non-executing repository discovery and literal source search."""
 from __future__ import annotations
 
+import ast
 from collections import Counter
 from pathlib import Path
 from pathspec import GitIgnoreSpec
@@ -49,6 +50,34 @@ class RepositoryIgnore:
 class RepositoryTools:
     def __init__(self, filesystem):
         self.filesystem = filesystem
+
+    def symbols(self, workspace_id, path, limit=80):
+        if Path(path).suffix.casefold() != '.py':
+            raise ValueError('Для структуры кода укажите файл Python (.py).')
+        _, relative, document = self.filesystem.read_document_file(workspace_id, path)
+        if len(document.text) > 256 * 1024:
+            raise ValueError('Для разбора структуры поддерживается до 256 Ки символов Python.')
+        try:
+            tree = ast.parse(document.text)
+        except SyntaxError as exc:
+            raise ValueError(f'Синтаксическая ошибка Python в строке {exc.lineno or "—"}.') from exc
+        except RecursionError as exc:
+            raise ValueError('Вложенность исходника превышает предел синтаксического разбора.') from exc
+        rows = []
+        pending = [(tree, '')]
+        kinds = {ast.ClassDef: 'class', ast.FunctionDef: 'def', ast.AsyncFunctionDef: 'async def'}
+        while pending:
+            node, prefix = pending.pop()
+            kind = kinds.get(type(node))
+            if kind:
+                if len(rows) == limit:
+                    return {'path': relative, 'revision': document.revision, 'symbols': rows, 'truncated': True}
+                name = prefix + node.name
+                rows.append({'name': name[:180], 'kind': kind,
+                             'start': node.lineno, 'end': node.end_lineno})
+                prefix = name + '.'
+            pending.extend((child, prefix) for child in reversed(list(ast.iter_child_nodes(node))))
+        return {'path': relative, 'revision': document.revision, 'symbols': rows, 'truncated': False}
 
     def overview(self, workspace_id):
         sync = self.filesystem.sync_index(workspace_id)

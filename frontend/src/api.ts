@@ -1,25 +1,14 @@
 /// <reference types="vite/client" />
 let desktopBaseUrl: string | null = null;
 let accessToken: string | null = null;
-let accessRequest: Promise<string> | null = null;
 
 export function setApiAccessToken(value: string | null) {
   accessToken = value;
-  accessRequest = null;
 }
 
 async function requestHeaders(options: RequestInit = {}) {
   if (!accessToken) {
-    accessRequest ||= fetch(getApiBaseUrl() + '/access-token', {
-      headers: {'X-Fortuna-Client': 'web'}, cache: 'no-store', signal: AbortSignal.timeout(10000),
-    }).then(async response => {
-      if (!response.ok) throw new Error('Не удалось подключиться к локальному API. Перезапустите приложение.');
-      const value = await response.json();
-      if (typeof value.token !== 'string' || !value.token) throw new Error('Некорректный ответ локального API.');
-      accessToken = value.token;
-      return value.token as string;
-    }).catch(error => {accessRequest = null; throw error;});
-    await accessRequest;
+    throw new Error('Доступ к локальному серверу инициализируется только настольным приложением. Перезапустите Фортуну.');
   }
   const headers = new Headers(options.headers);
   headers.set('X-Fortuna-Token', accessToken!);
@@ -29,14 +18,7 @@ async function requestHeaders(options: RequestInit = {}) {
 
 async function authenticatedFetch(path: string, options: RequestInit = {}) {
   const headers = await requestHeaders(options);
-  let response = await fetch(getApiBaseUrl() + path, {...options, headers});
-  // Dev reload rotates the process token. A rejected request has not reached
-  // its handler, so it can be retried once with a new web bootstrap token.
-  if (response.status === 401 && !desktopBaseUrl && !options.signal?.aborted) {
-    if (headers.get('X-Fortuna-Token') === accessToken) setApiAccessToken(null);
-    response = await fetch(getApiBaseUrl() + path, {...options, headers: await requestHeaders(options)});
-  }
-  return response;
+  return fetch(getApiBaseUrl() + path, {...options, headers});
 }
 
 export function setApiBaseUrl(value: string | null) {
@@ -44,10 +26,8 @@ export function setApiBaseUrl(value: string | null) {
 }
 
 export function getApiBaseUrl() {
-  const configured = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '');
   if (desktopBaseUrl) return desktopBaseUrl;
-  if (configured) return configured;
-  return import.meta.env.DEV ? '/api' : '';
+  throw new Error('Адрес локального сервера доступен только через desktop IPC.');
 }
 
 export async function api<T>(path:string, options:RequestInit={}):Promise<T>{

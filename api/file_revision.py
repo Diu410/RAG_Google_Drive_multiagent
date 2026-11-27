@@ -31,13 +31,19 @@ def _change_time(stream, stat):
     return None
 
 
-def file_revision(path):
+def file_revision(path, *, max_bytes=None):
     with path.open('rb') as stream:
         stat = os.fstat(stream.fileno())
+        if max_bytes is not None and stat.st_size > max_bytes:
+            raise ValueError('Размер файла превышает лимит операции.')
         change = _change_time(stream, stat)
         if change is None:
             digest = hashlib.blake2b(digest_size=20)
+            read_bytes = 0
             while block := stream.read(256 * 1024):
+                read_bytes += len(block)
+                if max_bytes is not None and read_bytes > max_bytes:
+                    raise ValueError('Размер файла превышает лимит операции.')
                 digest.update(block)
             change = digest.hexdigest()
         return f'{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{change}'

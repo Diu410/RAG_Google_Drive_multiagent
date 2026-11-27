@@ -11,7 +11,7 @@ from langchain_core.embeddings import Embeddings
 from llama_process import LlamaServerProcess
 from model_profiles import BASE_PROFILE, configured_path
 from settings import DATA_DIR
-from llm_contract import ProviderError
+from llm_contract import ProviderError, current_scope, check_execution
 
 
 class EmbeddingProvider(Protocol):
@@ -59,6 +59,7 @@ class LocalEmbeddings(Embeddings):
                 digest = hashlib.sha256()
                 with path.open('rb') as stream:
                     while block := stream.read(8 * 1024 * 1024):
+                        check_execution()
                         digest.update(block)
                 model_id = digest.hexdigest()
             elif not model_id:
@@ -85,6 +86,7 @@ class LocalEmbeddings(Embeddings):
                 collection.modify(metadata={**metadata, 'embedding_fingerprint': fingerprint})
 
     def embed_documents(self, texts):
+        check_execution()
         if not texts:
             return []
         with self._lock:
@@ -101,13 +103,18 @@ class LocalEmbeddings(Embeddings):
         return vectors
 
     def _embed_batch(self, client, batch):
+        check_execution()
+        scope = current_scope.get()
+        remaining = scope.remaining_seconds() if scope else None
+        timeout = min(120, remaining) if remaining is not None else 120
         # Preserve raw text, with no task prefixes. A count limit alone cannot
         # predict the token size of a batch, so shrink rejected batches safely.
         if self.backend == 'ollama':
-            response = client.post(self.url + '/api/embed', json={'model': self.alias, 'input': batch})
+            response = client.post(self.url + '/api/embed', json={'model': self.alias, 'input': batch}, timeout=timeout)
         else:
             response = client.post(self.url + '/v1/embeddings', json={
-                'model': self.alias, 'input': batch, 'encoding_format': 'float'})
+                'model': self.alias, 'input': batch, 'encoding_format': 'float'}, timeout=timeout)
+        check_execution()
         if (len(batch) > 1 and response.status_code in {400, 413}
                 and any(word in response.text.lower() for word in ('context', 'token', 'batch', 'too large', 'too long'))):
             middle = len(batch) // 2

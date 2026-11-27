@@ -8,10 +8,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check tracked sources for secrets
+      - name: Check source files for secrets
         run: python scripts/check_secrets.py
       - name: Check Python syntax
-        run: python -m compileall -q api scripts/check_secrets.py frontend/scripts/backend_entry.py
+        run: python -m compileall -q api checks scripts frontend/scripts/backend_entry.py
+      - name: Check runtime architecture invariants (no models or private fixtures)
+        run: python -m unittest discover -s checks -p "test_*.py" -v
   frontend:
     runs-on: windows-latest
     defaults:

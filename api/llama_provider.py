@@ -7,21 +7,23 @@ when a synchronous consumer is blocked waiting for the next token.
 from __future__ import annotations
 import asyncio
 import json
+import os
 import logging
 import queue
 import threading
 import time
 import uuid
 from contextlib import contextmanager, asynccontextmanager
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, field
 import httpx
 
 from llm_contract import (GenerationCancelled, GenerationDeadlineExceeded, GenerationMetrics, GenerationResult,
                           ProviderError, StructuredOutputTruncated, TokenDelta, current_scope, current_action,
-                          current_token_sink)
+                          current_token_sink, current_stage)
 from model_profiles import get_profile, SERVER_URL, REQUEST_TIMEOUT
 from prompt_budget import fit_prompt
+from inference_scheduler import InferenceScheduler
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,8 @@ class _Generation:
     request_started: float = 0
     deadline: float = 0
     timed_out: bool = False
+    queue_wait_ms: float = 0
+    stage: str | None = None
 
 
 class LlamaCppProvider:
@@ -59,6 +63,13 @@ class LlamaCppProvider:
         self._switching = False
         self._client = httpx.Client(transport=transport, timeout=10, trust_env=False)
         self._async_client = None
+        self.scheduler = InferenceScheduler(max_pending=max(1, int(os.getenv('LLAMA_QUEUE_LIMIT', '32'))))
+        self._stage_durations = {}
+
+    def estimate_generation_seconds(self, stage, default=8):
+        with self._lock:
+            samples = sorted(self._stage_durations.get(stage, ()))
+        return max(1, samples[int((len(samples) - 1) * .75)]) if samples else default
 
     @contextmanager
     def deployment_change(self):
@@ -72,6 +83,7 @@ class LlamaCppProvider:
             with self._lock:
                 self._token_counts.clear()
                 self._tokenizer_available = None
+                self._stage_durations.clear()
                 self._switching = False
 
     @contextmanager
@@ -87,6 +99,22 @@ class LlamaCppProvider:
                 self._inflight -= 1
 
     def count_prompt(self, messages, alias, thinking):
+        # Counter calls can precede generation outside the FIFO slot. A suspended
+        # main must wait for the complete small-model batch, not restart beside it.
+        if self.manager and getattr(self.manager, 'resume_required', False):
+            with self._inference_use(), self.scheduler.slot():
+                self.manager.resume_if_needed()
+                return self._count_prompt(messages, alias, thinking)
+        return self._count_prompt(messages, alias, thinking)
+
+    @contextmanager
+    def auxiliary_inference(self):
+        if not self.manager:
+            raise ProviderError('Экспериментальная сверка требует управляемой локальной модели.')
+        with self._inference_use(), self.scheduler.slot(), self.manager.release_for_auxiliary() as guard:
+            yield guard
+
+    def _count_prompt(self, messages, alias, thinking):
         import hashlib
         scope = current_scope.get()
         if scope:
@@ -198,7 +226,8 @@ class LlamaCppProvider:
 
     async def _receive(self, generation, payload):
         started = time.perf_counter()
-        metrics = GenerationMetrics(preparation_ms=(started - generation.request_started) * 1000)
+        metrics = GenerationMetrics(queue_wait_ms=generation.queue_wait_ms,
+            preparation_ms=(started - generation.request_started) * 1000)
         completed = False
         try:
             self._check_cancel(generation)
@@ -258,15 +287,20 @@ class LlamaCppProvider:
                 metrics.finish_reason = 'timeout'
             logger.info('llm_metrics %s', json.dumps({'generation_id': generation.id,
                 'task_id': generation.scope.task_id if generation.scope else None,
-                'action_id': generation.action_id, 'cancelled': generation.cancelled.is_set(), **asdict(metrics)}))
+                'action_id': generation.action_id, 'stage': generation.stage,
+                'cancelled': generation.cancelled.is_set(), **asdict(metrics)}))
 
     def stream(self, messages, **options):
         with self._inference_use():
-            yield from self._stream(messages, **options)
+            with self.scheduler.slot() as queue_wait_ms:
+                yield from self._stream(messages, queue_wait_ms=queue_wait_ms, **options)
 
     def _stream(self, messages, *, profile=None, temperature=None, max_tokens=None,
-               thinking=None, schema=None, generation_id=None, stop=None, reasoning_budget_tokens=None):
+               thinking=None, schema=None, generation_id=None, stop=None, reasoning_budget_tokens=None,
+               queue_wait_ms=0):
         request_started = time.perf_counter()
+        resume = getattr(self.manager, 'resume_if_needed', None)
+        if callable(resume):resume()
         if reasoning_budget_tokens is not None and (
                 type(reasoning_budget_tokens) is not int or reasoning_budget_tokens < 0):
             raise ProviderError('Бюджет рассуждения должен быть неотрицательным целым числом.')
@@ -318,7 +352,11 @@ class LlamaCppProvider:
         if schema is not None:
             payload['response_format'] = {'type': 'json_schema', 'json_schema': {'name': 'result', 'schema': schema}}
         generation = _Generation(generation_id or str(uuid.uuid4()), scope, current_action.get())
+        generation.stage = current_stage.get()
+        if scope:
+            scope.reserve_call()
         generation.request_started = request_started
+        generation.queue_wait_ms = queue_wait_ms
         generation.deadline = request_started + selected.generation_seconds
         loop = self._io_loop()
         with self._lock:
@@ -341,6 +379,14 @@ class LlamaCppProvider:
                     sink(item.text)
                 yield item
                 if item.done:
+                    with self._lock:
+                        self._stage_durations.setdefault(generation.stage, deque(maxlen=32)).append(
+                            item.metrics.request_total_ms / 1000)
+                    if scope:
+                        with scope.usage.lock:
+                            scope.usage.prompt_tokens += item.metrics.prompt_tokens or 0
+                            scope.usage.completion_tokens += item.metrics.completion_tokens or 0
+                            scope.usage.queue_wait_ms += queue_wait_ms
                     break
         finally:
             generation.future.cancel()
@@ -363,6 +409,7 @@ class LlamaCppProvider:
         return result
 
     def close(self):
+        self.scheduler.close()
         with self._lock:
             ids = list(self._active)
         for generation_id in ids:

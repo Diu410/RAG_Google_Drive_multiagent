@@ -4,7 +4,7 @@ import math
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
-from settings import DATA_DIR, API_DIR
+from settings import DATA_DIR, API_DIR, DEFAULT_CHAT_MODEL
 
 
 def configured_path(name, default):
@@ -61,6 +61,9 @@ def chat_model_catalog():
         ('qwen9b-q3', 'Qwen 3.5 · 9B Q3', DATA_DIR / 'models/Qwen3.5-9B-Q3_K_M.gguf'),
         ('gemma4e4b', 'Gemma 4 · E4B', DATA_DIR / 'models/gemma-4-E4B_q4_0-it.gguf'),
     ]
+    qwen_distill = DATA_DIR / 'models/Qwen3.8-9B-Distill-Q4_K_M.gguf'
+    if qwen_distill.is_file():
+        choices.append(('qwen38-distill', 'Qwen 3.8 · 9B Distill (Empero)', qwen_distill))
     if BASE_PROFILE.model_path.resolve() not in {path.resolve() for _, _, path in choices}:
         choices.insert(0, ('configured', BASE_PROFILE.model_path.stem, BASE_PROFILE.model_path))
     return choices
@@ -82,7 +85,7 @@ except (OSError, ValueError, KeyError, StopIteration, TypeError):
 
 
 def get_profile(name=None):
-    name = getattr(name, 'value', name) or os.getenv('LLAMA_DEFAULT_PROFILE', 'BALANCED')
+    name = getattr(name, 'value', name) or DEFAULT_CHAT_MODEL
     if name not in PROFILES:
         raise ValueError(f'Unknown model profile: {name}')
     profile = PROFILES[name]

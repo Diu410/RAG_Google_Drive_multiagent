@@ -17,7 +17,8 @@ import time
 
 from assistant_models import AssistantError
 from answer_review import _sources, _statements
-from evidence_audit import EvidenceAuditor
+from command_intent import command_text
+from evidence_audit import AuditProtocolError, EvidenceAuditor
 from file_revision import file_revision
 from llm_contract import current_scope, StructuredOutputTruncated, GenerationDeadlineExceeded
 from model_profiles import get_profile
@@ -41,6 +42,19 @@ def parts(text, limit=3600):
 def review_items(row):
     return row.get('retained_review',[])+row.get('review',[])+row.get('correction',[])
 
+
+def brief_checked_excerpt(paragraphs, *, limit=1400):
+    """Keep whole admitted sentences and give each source a place in the preview."""
+    bullets, seen = [], set()
+    for checked in paragraphs.values():
+        sentence = next((part for part in checked if part not in seen and len(part) + 3 <= limit), None)
+        if sentence:
+            seen.add(sentence)
+            bullets.append('- ' + sentence)
+            limit -= len(sentence) + 3
+        if len(bullets) >= 6:
+            break
+    return '\n'.join(bullets)
 
 class DirectorySummary:
     def __init__(self, filesystem):
@@ -292,6 +306,8 @@ class DirectorySummary:
                             # consume repairs before the last file is attempted.
                             deferred.append((source,index,text,row,rejected,checked_claims,paragraphs))
                         # A partially rejected part is not a complete summary.
+                except AuditProtocolError as exc:
+                    row.update(error=type(exc).__name__, audit_code=exc.code)
                 except (ValueError, RuntimeError, OSError, AttributeError) as exc:
                     row['error']=type(exc).__name__
                 if (findings and row['status']=='SUPPORTED'
@@ -342,6 +358,13 @@ class DirectorySummary:
         covered=sum(r['complete'] for r in report)
         total=len(report)+len(inventory['omitted'])
         complete=covered==total and not inventory['scan_errors'] and not inventory['scan_truncated']
+        from answer_contract import current_contract
+        contract = current_contract.get()
+        wording = command_text(contract.question) if contract else ''
+        themes = re.search(r'\b(?:о\s+ч[её]м|обзор\w*|сводк\w*)\b', wording)
+        detail = re.search(r'\b(?:подробн\w*|детальн\w*|разв[её]рнут\w*|целиком|полностью|'
+                           r'по\s+каждому|перескажи(?:те)?\s+(?:вс[еюё]|кажд\w*))\b', wording)
+        brief = bool(chat and contract and (contract.brief or themes and not detail))
         title='Общий пересказ' if complete else 'Неполный пересказ'
         intro=(f'# {title}\n\nИсточников с проверенным пересказом: {covered} из {total}. '
             'Охват: выбранная область источников; доступные форматы с учётом исключений индекса. '
@@ -359,21 +382,33 @@ class DirectorySummary:
                 ('' if chat else ' Документ не сохранён.'),422)
         body = '\n\n'.join(sections)
         overview_status = 'NOT_REQUESTED'
-        from answer_contract import current_contract
-        contract = current_contract.get()
-        if chat and contract and contract.brief:
+        if brief:
+            intro = f'Сверка пересказа завершена для {covered} из {total} документов.'
+            if not complete:
+                intro += ' Пересказ всей области не завершён.'
+            if gaps:
+                footer = f'\n\nПропуски — {len(gaps)}. Причины доступны в журнале действий.'
+                short_paths = [path for path in gaps[:3] if len(path) <= 120]
+                if short_paths:
+                    footer += '\n' + '\n'.join('- ' + path for path in short_paths)
+            if inventory['scan_truncated'] or inventory['scan_errors']:
+                footer += '\n\nОбход папки ограничен или завершился с ошибками.'
             try:
                 scope = current_scope.get()
                 if scope and scope.remaining_seconds() is not None and scope.remaining_seconds()<15:
                     raise GenerationDeadlineExceeded('No overview budget')
                 async with execution.action('SYNTHESIZE_DIRECTORY_OVERVIEW') as action:
                     overview = await asyncio.to_thread(self.overview,report,inventory['sources'],model,client)
+                    if len(overview['text']) > 1400:
+                        raise ValueError('Overview exceeds brief output budget')
                     action.output = overview
                 body = overview['text']
                 overview_status = 'SUPPORTED'
             except (ValueError,RuntimeError,OSError,AttributeError) as exc:
                 overview_status = type(exc).__name__
-                body = 'Краткий сводный обзор не прошёл сверку; ниже сохранены проверенные разделы.\n\n'+body
+                excerpt = brief_checked_excerpt(paragraphs_by_path)
+                body = ('Краткая выборка проверенных тезисов.\n\n' + excerpt if excerpt
+                        else 'Проверенных тезисов для краткого обзора нет.')
             # New text must not race a changed source, including the synthesis.
             if not await asyncio.to_thread(self.unchanged,workspace_id,inventory,excluded):
                 raise AssistantError('Состав или содержимое папки изменились. Пересказ не опубликован; повторите запрос.',409)

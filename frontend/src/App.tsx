@@ -41,7 +41,9 @@ import {WorkspaceIndexDetails, type WorkspaceIndexStatus, type WorkspaceIndexRes
 import { useChats } from "./useChats";
 import { useModelStatus } from "./useModelStatus";
 import { RepositoryTaskDetails } from "./RepositoryTaskDetails";
+import { LocalDesktopControls } from "./LocalDesktopControls";
 import type { Chat, GraphInfo, Message, Verification } from "./chatTypes";
+import { groupAnswerVersions } from "./answerVersions";
 const GraphExplorer = lazy(() => import("./GraphExplorer").then(module => ({ default: module.GraphExplorer })));
 import "./router.css";
 import "./workspace.css";
@@ -133,6 +135,7 @@ function SafeMarkdown({ children }: { children: string }) {
   </Suspense>;
 }
 export default function App() {
+  const messageInput = useRef<HTMLTextAreaElement>(null);
   const [error, setError] = useState("");
   const report = (error: unknown) => setError(error instanceof Error ? error.message : "Не удалось выполнить действие. Проверьте подключение к серверу.");
   const [search, setSearch] = useState("");
@@ -1128,12 +1131,12 @@ export default function App() {
               </div>
               <SafeMarkdown>{m.content}</SafeMarkdown>
               {m.interpretation?.status==='INTERPRETATION' && <small>Интерпретация модели отделена от сведений источников; проверены её основания, не доказан сам вывод.</small>}
-              {m.context_memory && m.context_memory.version>0 && <small>Контекст диалога сжат. Полная история сохранена.</small>}
+              {m.context_memory?.compacted && <small>Контекст диалога сжат. Полная история сохранена.</small>}
               {m.task_policy?.kind==='LONG' && <small>Длительная задача · результаты шагов сохранены в журнале.</small>}
-              {(['REPOSITORY_AGENT','LOCAL_TOOLS','WORKSPACE_SUMMARY','WORKSPACE_ACTION_STATUS'].includes(m.strategy || '') || m.interpretation) && m.task_id && <RepositoryTaskDetails taskId={m.task_id}/>}
+              {(['REPOSITORY_AGENT','LOCAL_TOOLS','LOCAL_ENVIRONMENT','WORKSPACE_SUMMARY','WORKSPACE_ACTION_STATUS'].includes(m.strategy || '') || m.interpretation) && m.task_id && <RepositoryTaskDetails taskId={m.task_id}/>}
               {m.role === "assistant" && m.strategy && (
                 <span className="strategy">
-                  {m.strategy === 'REPOSITORY_AGENT' ? 'Работа с проектом' : m.strategy === 'WORKSPACE_SUMMARY' ? 'Пересказ папки' : m.strategy === 'WORKSPACE_ACTION_STATUS' ? 'Отчёт о действиях' : m.strategy.replaceAll("_", " ")}
+                  {m.strategy === 'LOCAL_ENVIRONMENT' ? 'Локальное окружение' : m.strategy === 'REPOSITORY_AGENT' ? 'Работа с проектом' : m.strategy === 'WORKSPACE_SUMMARY' ? 'Пересказ папки' : m.strategy === 'WORKSPACE_ACTION_STATUS' ? 'Отчёт о действиях' : m.strategy.replaceAll("_", " ")}
                 </span>
               )}
               {m.verification && (
@@ -1175,6 +1178,13 @@ export default function App() {
                     </span>
                   </div>
                   {m.verification.warning && <p>{m.verification.warning}</p>}
+                  {m.verification.review_details?.native_verifier && <p>
+                    Экспериментальная 492-LoRA · заменено проверок: {m.verification.review_details.native_verifier.replaced}
+                    /{m.verification.review_details.native_verifier.attempted}
+                    {' · '}возвратов к обычной сверке: {m.verification.review_details.native_verifier.fallback}
+                    {m.verification.review_details.native_verifier.total_seconds != null &&
+                      ` · этап с переключением: ${m.verification.review_details.native_verifier.total_seconds.toFixed(1)} с`}
+                  </p>}
                   {m.verification.checked_answer && m.verification.checked_answer.trim() !== m.content.trim() && (
                     <p>Эта проверка относится к другой версии ответа.</p>
                   )}
@@ -1226,12 +1236,18 @@ export default function App() {
                 <details>
                   <summary>Как создавался ответ</summary>
                   <p>Черновик до проверки источников; может содержать ошибки.</p>
-                  {[m.steps.draft, m.steps.edited, ...(m.steps.enhanced || [])]
-                    .filter((v, n, versions): v is string => typeof v === 'string' && !!v.trim()
-                      && versions.findIndex(candidate => candidate?.trim() === v.trim()) === n)
-                    .map((v, n) => (
-                      <SafeMarkdown key={n}>{v}</SafeMarkdown>
-                    ))}
+                  {groupAnswerVersions(m.steps).map(group => (
+                    <section key={group.key} className="answer-version">
+                      <strong>{group.versions[0].labels.join(" / ")}</strong>
+                      <SafeMarkdown>{group.versions[0].text}</SafeMarkdown>
+                      {group.versions.slice(1).map(version => (
+                        <details key={version.text}>
+                          <summary>{version.labels.join(" / ")}: изменились только кавычки — показать версию</summary>
+                          <SafeMarkdown>{version.text}</SafeMarkdown>
+                        </details>
+                      ))}
+                    </section>
+                  ))}
                 </details>
               )}
               <CopyButton text={m.content} />
@@ -1255,6 +1271,11 @@ export default function App() {
           <div ref={bottom} />
         </div>
         <div className="composer-wrap">
+          <LocalDesktopControls disabled={locked} onPick={phrase => {
+            setInput(phrase);
+            setVoiceDraft(false);
+            messageInput.current?.focus();
+          }} />
           {error && (
             <div className="error" role="alert">
               {error}
@@ -1327,11 +1348,12 @@ export default function App() {
               </div>
             )}
             <textarea
+              ref={messageInput}
               aria-label="Сообщение"
               placeholder={
                 live
                   ? "Live: текст и голос будут отправлены с потоковым ответом и озвучиванием"
-                  : "Напишите сообщение…"
+                  : "Напишите сообщение, например «Открой YouTube»"
               }
               value={input}
               disabled={locked}
@@ -1763,8 +1785,7 @@ export default function App() {
             {workspaceIndexMessage && <p role="status">{workspaceIndexMessage}</p>}
             {workspace && <details className="workspace-help">
               <summary>Действия в чате</summary>
-              <p>Попросите создать документ, изменить текст или сохранить PDF. Для кода — исправить ошибку и запустить тесты.
-                Проверки исполняют код выбранного проекта с вашими правами.</p>
+              <p>Попросите найти файл, создать документ, изменить текст или сохранить ответ в PDF.</p>
               <p>Просмотр файлов не меняет источники ответа. Действия и папка сохранения задаются отдельно.</p>
             </details>}
             {error && <p className="error">{error}</p>}

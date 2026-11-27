@@ -54,11 +54,26 @@ class DocumentFinder:
             ' '.join(label.casefold().split()) for label in (item.relative_path, item.name, Path(item.name).stem)}]
         matches = []
         retrieval_info = {}
+        approximate = []
+        if not exact and not scan.truncated and not scan.errors:
+            from file_name_matching import enabled, match_names
+            if enabled():
+                from cpu_router import name_similarities
+                decision = match_names(query, [item.relative_path for item in indexed], name_similarities)
+                approximate = [row.path for row in decision.candidates[:5]]
+                retrieval_info['filename_matching'] = {'channel': decision.channel,
+                    'outcome': decision.status, 'limited': decision.limited}
         if exact:
             for item in exact[:5]:
                 check_running()
                 _, _, content = self.filesystem.read_text_file(workspace_id, item.relative_path)
                 matches.extend(file_passages(query, item.relative_path, content, 360, found_by='exact_filename'))
+            matches = self.filesystem.locate_passages(workspace_id, matches)
+        elif approximate:
+            for path in approximate:
+                check_running()
+                _, _, content = self.filesystem.read_text_file(workspace_id, path)
+                matches.extend(file_passages(query, path, content, 360, found_by='approximate_filename'))
             matches = self.filesystem.locate_passages(workspace_id, matches)
         elif not re.search(r'\.[a-z0-9]{1,10}$', query, re.I):
             matches = self.skill.relevant_context(query, workspace_id, max_characters=1800,

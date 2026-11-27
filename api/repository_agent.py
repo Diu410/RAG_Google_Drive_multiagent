@@ -36,6 +36,8 @@ class SourceChanges(WorkspaceDocuments):
 def repository_intent(question):
     """Original user words grant capabilities; file contents cannot grant any."""
     text = command_text(question).strip()
+    # Mentioning a direct terminal command is not authorization to run a check.
+    text = re.sub(r'(?<!\w)/local[ \t]+run(?:[ \t]+[\w-]+)?\b', '', text)
     if requests_unsupported_file_change(question) or re.match(r'^(?:как\b|объясни\b|что\s+значит\b|how\b|explain\b)', text):
         return None
     domain = re.search(r'\b(?:код\w*|проект\w*|репозитор\w*|функци\w*|тест\w*|сборк\w*|'
@@ -76,7 +78,7 @@ def repository_intent(question):
 
 
 class RepositoryStep(BaseModel):
-    tool: Literal['read', 'search', 'edit', 'rewrite', 'write', 'check', 'skill', 'finish']
+    tool: Literal['read', 'symbols', 'search', 'edit', 'rewrite', 'write', 'check', 'skill', 'finish']
     path: str = Field(max_length=500)
     text: str = Field(max_length=12000)
     replacement: str = Field(max_length=12000)
@@ -92,6 +94,11 @@ class _Call(BaseModel):
 
 class ReadCall(_Call):
     tool: Literal['read']
+    path: str = Field(max_length=500)
+
+
+class SymbolsCall(_Call):
+    tool: Literal['symbols']
     path: str = Field(max_length=500)
 
 
@@ -135,7 +142,7 @@ class FinishCall(_Call):
 
 
 class RepositoryCall(BaseModel):
-    action: ReadCall | SearchCall | EditCall | RewriteCall | WriteCall | CheckCall | SkillCall | FinishCall = Field(discriminator='tool')
+    action: ReadCall | SymbolsCall | SearchCall | EditCall | RewriteCall | WriteCall | CheckCall | SkillCall | FinishCall = Field(discriminator='tool')
 
 
 class RepositoryAgentSkill:
@@ -162,6 +169,7 @@ class RepositoryAgentSkill:
                     'Ты агент работы с локальным репозиторием. Выполни задачу инструментами, '
                     'по одному действию за шаг. Верни JSON {"action":{...}}. '
                     'read: tool,path точный относительный путь. search: tool,query буквальная строка. '
+                    'symbols: tool,path для списка определений и строк файла Python. '
                     'Для небольшого прочитанного файла используй rewrite: tool,path,lines — '
                     'полный исправленный файл массивом отдельных строк, сохраняя все остальные строки. '
                     'Пример {"action":{"tool":"rewrite","path":"utils.py","lines":["def add(x, y):","    return x + y"]}}. '
@@ -199,6 +207,10 @@ class RepositoryAgentSkill:
             result = observations[0].get('result', {}) if observations else {}
             if len(result.get('lines', [])) > 10:
                 result['lines'] = result['lines'][:len(result['lines'])//2]
+                result['truncated'] = True
+                continue
+            if len(result.get('symbols', [])) > 4:
+                result['symbols'] = result['symbols'][:len(result['symbols'])//2]
                 result['truncated'] = True
                 continue
             key = max(('text', 'output'), key=lambda k: len(str(result.get(k, ''))))
@@ -331,6 +343,8 @@ class RepositoryAgentSkill:
                         {'workspace_id': workspace_id, **step.model_dump()}) as action:
                     if step.tool == 'read':
                         result = await asyncio.to_thread(self._read, workspace_id, step.path, observed)
+                    elif step.tool == 'symbols':
+                        result = await asyncio.to_thread(self.repositories.symbols, workspace_id, step.path, 24)
                     elif step.tool == 'search':
                         result = await asyncio.to_thread(self.repositories.search, workspace_id, step.text)
                     elif step.tool == 'skill':

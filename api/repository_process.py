@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from llm_contract import current_scope, GenerationCancelled, GenerationDeadlineExceeded
+from llm_contract import check_execution
 
 
 class ProjectChecks:
@@ -25,6 +25,8 @@ class ProjectChecks:
         self.filesystem = filesystem
         self.timeout = timeout
         self.output_limit = output_limit
+        self._running = set()
+        self._lock = threading.Lock()
 
     def root(self, workspace_id):
         return Path(self.filesystem.repository.get(workspace_id).root_path).resolve(strict=True)
@@ -64,32 +66,43 @@ class ProjectChecks:
     def _stop(process):
         if process.poll() is not None:
             return
-        if os.name == 'nt':
-            # Only this Popen child's process tree; never a global name/port kill.
-            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW, check=False)
-        else:
-            try:
+        try:
+            if os.name == 'nt':
+                # Resolve the system binary independently of the project and PATH.
+                windows = Path(os.environ.get('SystemRoot', ''))
+                if windows.is_absolute():
+                    subprocess.run([str(windows/'System32/taskkill.exe'), '/PID', str(process.pid), '/T', '/F'],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                        creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+            else:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
 
-    def run(self, workspace_id, check_id):
-        checks = self.discover(workspace_id)
-        if check_id not in checks:
-            raise ValueError('Выберите ID существующей проверки из каталога проекта.')
-        return self._run(self.root(workspace_id), checks[check_id]['argv'], check_id)
+    def run(self, workspace_id, check_id, *, background_output=None):
+        root = self.root(workspace_id)
+        key = os.path.normcase(str(root))
+        with self._lock:
+            if key in self._running:
+                raise ValueError('В этой рабочей папке уже выполняется проверка.')
+            self._running.add(key)
+        try:
+            checks = self.discover(workspace_id)
+            if check_id not in checks:
+                raise ValueError('Выберите ID существующей проверки из каталога проекта.')
+            if background_output is not None:
+                return self._run(root, checks[check_id]['argv'], check_id, timeout=180, on_output=background_output)
+            return self._run(root, checks[check_id]['argv'], check_id)
+        finally:
+            with self._lock:
+                self._running.remove(key)
 
-    def _run(self, root, argv, check_id):
-        scope = current_scope.get()
-        if scope:
-            scope.check_deadline()
-            if scope.cancelled.is_set():
-                raise GenerationCancelled()
+    def _run(self, root, argv, check_id, *, timeout=None, on_output=None):
+        check_execution()
         started = time.perf_counter()
         env = dict(os.environ, CI='true', PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1',
                    GIT_TERMINAL_PROMPT='0', NO_COLOR='1')
@@ -101,41 +114,65 @@ class ProjectChecks:
         env.update(KONTUR_DATA_DIR=isolated.name, RAG_DB_PATH=str(Path(isolated.name)/'check.db'),
                    CHROMA_PATH=str(Path(isolated.name)/'chroma'), LLAMA_AUTOSTART='false',
                    PYTHONDONTWRITEBYTECODE='1', PYTHONPYCACHEPREFIX=str(Path(isolated.name)/'pycache'))
-        process = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
-            start_new_session=os.name != 'nt')
+        try:
+            process = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+                start_new_session=os.name != 'nt')
+        except OSError:
+            isolated.cleanup()
+            raise
         tail = bytearray()
         total = 0
+        output_complete = False
 
-        def consume():
-            nonlocal total
-            while chunk := process.stdout.read(4096):
+        def drain():
+            nonlocal total, output_complete
+            for _ in range(16):
+                chunk = process.stdout.read(4096)
+                if chunk is None:  # Pipe still open with no data available.
+                    if on_output:
+                        on_output(bytes(tail))
+                    return False
+                if not chunk:
+                    output_complete = True
+                    if on_output:
+                        on_output(bytes(tail))
+                    return False
                 total += len(chunk)
                 tail.extend(chunk)
                 del tail[:-self.output_limit]
+            if on_output:
+                on_output(bytes(tail))
+            return True
 
-        reader = threading.Thread(target=consume, daemon=True)
-        reader.start()
         timed_out = False
         try:
+            # Python 3.12 supports nonblocking pipes on Windows. A descendant
+            # that inherits stdout cannot hold this task or a reader thread open.
+            os.set_blocking(process.stdout.fileno(), False)
             while process.poll() is None:
-                if scope:
-                    if scope.cancelled.is_set():
-                        raise GenerationCancelled()
-                    scope.check_deadline()
-                if time.perf_counter()-started >= self.timeout:
+                check_execution()
+                if time.perf_counter()-started >= (self.timeout if timeout is None else timeout):
                     timed_out = True
                     break
-                time.sleep(.05)
-        finally:
+                if output_complete or not drain():
+                    time.sleep(.05)
             self._stop(process)
-            reader.join(timeout=2)
-            process.stdout.close()
-            isolated.cleanup()
+            drain_until = time.perf_counter() + 2
+            while not output_complete and time.perf_counter() < drain_until:
+                check_execution()
+                if not drain() and not output_complete:
+                    time.sleep(.02)
+        finally:
+            try:
+                self._stop(process)
+            finally:
+                process.stdout.close()
+                isolated.cleanup()
         output = bytes(tail).decode('utf-8', errors='replace')
         empty_tests = 'Ran 0 tests' in output or 'no tests ran' in output
-        return {'check': check_id, 'argv': argv, 'exit_code': process.returncode,
-            'passed': process.returncode == 0 and not timed_out and not empty_tests,
+        return {'check': check_id, 'argv': argv, 'pid': process.pid, 'exit_code': process.returncode,
+            'passed': process.returncode == 0 and not timed_out and not empty_tests and output_complete,
             'timed_out': timed_out, 'seconds': round(time.perf_counter()-started, 3),
-            'output': output, 'truncated': total > self.output_limit}
+            'output': output, 'truncated': total > self.output_limit, 'output_complete': output_complete}

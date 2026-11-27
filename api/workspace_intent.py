@@ -10,15 +10,36 @@ _DISPLAY = re.compile(
 _INSIDE = re.compile(
     r'^\s*(?:а\s+)?(?:что\s+(?:внутри|в|написано\s+в|находится\s+в)|'
     r'what\s+(?:is\s+)?(?:inside|in))\s+'
-    r'(?:(?:файл|документ|заметк)\w*\s+|(?:the\s+)?file\s+)?(.+?)\s*[?!]*$', re.I)
+    r'(?P<file_marker>(?:файл|документ|заметк)\w*\s+|(?:the\s+)?file\s+)?(?P<target>.+?)\s*[?!]*$', re.I)
 _DIRECTORY_TARGET = re.compile(r'^(?:папк|директор|workspace|воркспейс|folder|directory)\w*\b', re.I)
 _PRONOUN_TARGET = re.compile(r'^(?:эт\w*|текущ\w*|данн\w*|нем|нём|ней|его|е[её]|it|this|that)\b', re.I)
 
 
+def directory_inventory_target(question):
+    """Return the named folder, an empty current-folder target, or None."""
+    match = re.fullmatch(
+        r'\s*(?:а\s+)?что\s+(?:(?:есть|лежит|находится)\s+)?(?:внутри|в)\s+'
+        r'(?:(?:этой|текущей|рабочей|выбранной|данной)\s+)?(?:папке|папки|директории)'
+        r'(?:\s+(.+?))?\s*[?!.]*\s*', question, re.I)
+    if not match:
+        return None
+    label = (match[1] or '').strip()
+    if not label or label.casefold() in {'сейчас', 'вообще', 'тут', 'здесь'}:
+        return ''
+    if label.startswith(('«', '"', '“', chr(96))):
+        endings = {'«': '»', '"': '"', '“': '”', chr(96): chr(96)}
+        return label[1:-1].strip() or None if label[-1] == endings[label[0]] else None
+    if re.search(r'[,;!?]|\b(?:перескаж\w*|объясн\w*|расскажи\w*|сравни\w*|опиши\w*|'
+                 r'написан\w*|содержан\w*|о\s+ч[её]м)\b', label, re.I):
+        return None
+    return label
+
+
 def _literal_target(match, text):
-    target = match.group(1).strip().rstrip('?!.').strip(' "\'«»`“”')
+    group = 'target' if match.re is _INSIDE else 1
+    target = match.group(group).strip().rstrip('?!.').strip(' "\'«»`“”')
     if re.fullmatch(r'md|markdown|txt|pdf|docx|html?|csv|tsv|json',target,re.I):
-        label=re.search(r'((?:файл|документ|заметк)\w*)\s+$',text[:match.start(1)],re.I)
+        label=re.search(r'((?:файл|документ|заметк)\w*)\s+$',text[:match.start(group)],re.I)
         if label:target=label[1]+' '+target
     return target
 
@@ -36,7 +57,7 @@ def asks_last_opened_file(text: str) -> bool:
         r'(?:(?:вообще|именно|сейчас|только\s+что)\s+)?открыл[аи]?\s*[?!.]*',command_text(text).strip(),re.I))
 
 
-def display_file_target(text: str) -> str:
+def display_file_target(text: str, *, allow_unmarked: bool = False) -> str:
     """Return a literal file description; folder requests and pronouns stay separate."""
     commands = command_text(text)
     match = _DISPLAY.search(text)
@@ -47,6 +68,9 @@ def display_file_target(text: str) -> str:
         return ''
     target = _literal_target(match,text)
     literal = bool(re.search(r'\.\w{1,10}$',target))
+    if (match.re is _INSIDE and not allow_unmarked and not match['file_marker']
+            and not re.search(r'\.\w{1,10}(?:\s|$)|[/\\]', target)):
+        return ''
     if (not target or _DIRECTORY_TARGET.search(target) or (not literal and (
             _PRONOUN_TARGET.search(target) or references_created_file(target)))
             or re.match(r'^(?:о|об|про|about)\b', target, re.I)):

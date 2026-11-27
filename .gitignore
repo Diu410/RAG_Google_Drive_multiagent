@@ -68,6 +68,7 @@ htmlcov/
 *.gguf
 runtime/
 api/models/
+api/verifier-shadow/
 chat-model-selection.json
 frontend/src-tauri/resources/llama/
 frontend/src-tauri/gen/

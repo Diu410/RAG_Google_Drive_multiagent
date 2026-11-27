@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from starlette.exceptions import HTTPException
 
 from settings import MAX_UPLOAD_BYTES
+from desktop_policy import browser_route_status
 
 API_TOKEN = os.environ.get('KONTUR_API_TOKEN') or secrets.token_urlsafe(32)
 ALLOWED_ORIGINS = {
@@ -20,7 +21,8 @@ class LocalAccessMiddleware:
     def __init__(self, app, *, token=None, desktop=None, allowed_hosts=None):
         self.app = app
         self.token = token or API_TOKEN
-        self.desktop = os.getenv('KONTUR_DESKTOP') == '1' if desktop is None else desktop
+        # Keep the former constructor argument compatible; neither value enables
+        # browser access. Credentials are now supplied exclusively through IPC.
         self.allowed_hosts = set(allowed_hosts or ('127.0.0.1', 'localhost', '::1'))
         self.json_limit = int(os.getenv('MAX_JSON_REQUEST_BYTES', str(8 * 1024 * 1024)))
 
@@ -45,19 +47,12 @@ class LocalAccessMiddleware:
         origin = headers.get(b'origin')
         if origin and origin not in ALLOWED_ORIGINS and origin != f"{scope.get('scheme', 'http')}://{host}":
             return await reject(403, 'Origin is not allowed')
+        path = scope['path']
+        if status := browser_route_status(path):
+            return await reject(status, 'Use the Fortuna desktop application')
         if scope['method'] == 'OPTIONS':
             return await self.app(scope, receive, send)
-        path = scope['path']
-        if path == '/access-token':
-            if self.desktop or scope['method'] != 'GET' or headers.get(b'x-fortuna-client') != 'web':
-                return await reject(403, 'API access must be initialized by the application')
-            body = json.dumps({'token': self.token}).encode()
-            await send({'type': 'http.response.start', 'status': 200,
-                        'headers': [(b'content-type', b'application/json'), (b'cache-control', b'no-store'),
-                                    (b'x-content-type-options', b'nosniff')]})
-            return await send({'type': 'http.response.body', 'body': body})
-        public = scope['method'] in {'GET', 'HEAD'} and (
-            path in {'/', '/api/health', '/favicon.ico'} or path.startswith('/assets/'))
+        public = scope['method'] in {'GET', 'HEAD'} and path == '/api/health'
         supplied = headers.get(b'x-fortuna-token', '')
         if not public and not hmac.compare_digest(supplied.encode(), self.token.encode()):
             return await reject(401, 'Initialize API access or restart the application')

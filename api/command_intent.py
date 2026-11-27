@@ -18,6 +18,34 @@ def requests_unsupported_file_change(text: str) -> bool:
     return False
 
 
+def requests_project_development(text: str) -> bool:
+    """Recognize explicit development requests without treating every mention of code as a task."""
+    commands = command_text(text)
+    if re.search(r'\b(?:как|how\s+to)\s+(?:самому\s+|мне\s+)?(?:исправить|написать|запустить|fix|write|run)\b',
+                 commands):
+        return False
+    def positive(pattern):
+        return any(not re.search(r'\b(?:не|not|never)\s+(?:\w+\s+){0,2}$', commands[:match.start()])
+                   for match in re.finditer(pattern, commands, re.I))
+
+    if positive(r'\b(?:исправь|почини|отрефактори|отладь|разбери|проанализируй|измени|исправить|'
+                r'починить|fix|refactor|debug|review)\b[^.!?\n]{0,80}'
+                r'(?:\b(?:репозитор\w*|исходный\s+код|код\s+проекта|'
+                r'ошибк\w*\s+(?:в\s+)?коде|repository|source\s+code)\b|'
+                r'\.(?:py|js|ts|tsx|rs|go|java|cpp)\b)'):
+        return True
+    if not positive(r'\b(?:напиши|написать|сгенерируй|сгенерировать|реализуй|write|generate|implement)\b'
+                    r'[^.!?\n]{0,45}\b(?:код|скрипт|приложение|программу\s+на|code|script|an?\s+app)\b'):
+        return False
+    if re.search(r'\b(?:код\s+(?:из|доступа|входа|подтверждения)|'
+                 r'скрипт\s+(?:звонка|разговора|продаж|общения))\b', commands):
+        return False
+    return not re.search(
+        r'\b(?:файл\w*|папк\w*|каталог\w*|диск\w*|компьютер\w*|принтер\w*|'
+        r'браузер\w*|powershell|windows|процесс\w*|диспетчер\s+задач|'
+        r'files?|folders?|disk|computer|printer|browser|processes)\b', commands)
+
+
 def requests_file_open(text: str) -> bool:
     # Quoted commands are discussed text, not authorization. Paths inside
     # quotes may still be used by the resolver after authorization is checked.

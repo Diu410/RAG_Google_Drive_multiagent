@@ -14,6 +14,7 @@ import subprocess
 import sys
 import uuid
 import time
+from collections import Counter
 from contextlib import closing
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -40,7 +41,7 @@ from workspace_intent import (display_file_target, open_file_target, is_contents
                               permits_workspace_operation, references_active_file, requests_active_file_read)
 
 
-# Short-lived snapshots inside an assistant request, shared with worker threads.
+# Snapshots inside an assistant request, shared with worker threads.
 # Outside an assistant request, explicit sync always observes the filesystem.
 workspace_scan_cache = ContextVar('workspace_scan_cache', default=None)
 # Query-time cold scans must not become hundreds of synchronous index writes.
@@ -271,6 +272,10 @@ class WorkspaceRepository:
                 (content_hash, status, error[:1000] if error else None, workspace_id, relative_path))
 
 
+class FileReferenceNotFound(AssistantError):
+    """Completed filename matching found no candidate."""
+
+
 class FilesystemProvider:
     """Lists entries without allowing access outside the selected root."""
     def __init__(self, repository: WorkspaceRepository, max_entries: int = 500, opener=None,
@@ -317,12 +322,13 @@ class FilesystemProvider:
         subprocess.Popen([command, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def sync_index(self, workspace_id: str, max_files: int = 20_000) -> WorkspaceSyncResult:
+        from llm_contract import check_execution
+        check_execution()
         cache = workspace_scan_cache.get()
         key = (id(self), workspace_id, max_files)
         if cache is not None and key in cache:
-            scanned_at, result = cache[key]
-            if time.monotonic() - scanned_at < 1.0:
-                return result.model_copy(deep=True)
+            _, result = cache[key]
+            return result.model_copy(deep=True)
         result = self._sync_index(workspace_id, max_files)
         if cache is not None and not result.truncated and not result.errors:
             cache[key] = (time.monotonic(), result.model_copy(deep=True))
@@ -345,6 +351,8 @@ class FilesystemProvider:
             errors.append(str(error))
 
         for directory, names, files in os.walk(root, followlinks=False, onerror=failed_walk):
+            from llm_contract import check_execution
+            check_execution()
             names[:] = self._visible_directories(directory, names)
             try:
                 names[:] = [name for name in names if not ignore.ignored(Path(directory) / name, True)]
@@ -354,6 +362,7 @@ class FilesystemProvider:
                 names[:] = []
                 continue
             for name in files:
+                check_execution()
                 path = Path(directory) / name
                 if self._is_link(path):
                     continue
@@ -777,10 +786,13 @@ class FilesystemProvider:
         return output
 
     def find_text_file(self, workspace_id: str, question: str, model: str | None = None,
-                       current_directory: str = "") -> str:
-        self.sync_index(workspace_id)
-        candidates = [item.relative_path for item in self.repository.indexed_files(workspace_id)
-                      if item.readable][:2000]
+                       current_directory: str = "", *, allow_approximate: bool = True) -> str:
+        from file_name_matching import enabled as name_matching_enabled
+        approximate = allow_approximate and name_matching_enabled()
+        scan = self.sync_index(workspace_id)
+        available = [item.relative_path for item in self.repository.indexed_files(workspace_id) if item.readable]
+        matching_incomplete = scan.truncated or bool(scan.errors) or len(available) > 2000
+        candidates = available[:2000]
         workspace = self.repository.get(workspace_id)
         root = Path(workspace.root_path).resolve(strict=True)
         try:
@@ -807,8 +819,13 @@ class FilesystemProvider:
             r"\s+(?:файл\w*\s+)?(.+?)\s*[?.!]*$",
             question, re.IGNORECASE,
         )
-        if explicit:
-            requested_label = explicit.group(1).strip()
+        target = (display_file_target(question) or open_file_target(question)
+                  or (question.strip() if _NAMED_FILE_RE.fullmatch(question.strip()) else '')) if approximate else ''
+        if explicit or target:
+            requested_label = explicit.group(1).strip() if explicit else target
+            if (approximate and not explicit_directory
+                    and re.search(r'\sв\s+(?:папк|директор)\w*\s+', command_text(question), re.I)):
+                raise AssistantError('Указанная папка не найдена. Уточните путь к файлу.', 404)
             if explicit_directory:
                 # The directory is a scope, not part of the filename:
                 # "открой app.json в папке .obsidian" must resolve app.json.
@@ -853,7 +870,7 @@ class FilesystemProvider:
                     "Найдено несколько файлов с таким именем. Выберите относительный путь:\n" + options, 409
                 )
             requested_terms = {_term_key(term) for term in re.findall(r"[\w-]+", requested, re.UNICODE)}
-            requested_numbers = re.findall(r"\d+", requested)
+            requested_numbers = re.findall(r"\d+", Path(requested).stem if approximate else requested)
             eligible = [path for path in candidates
                         if re.findall(r"\d+", Path(path).stem.casefold()) == requested_numbers]
             directory_scope = explicit_directory or current_directory.strip("/")
@@ -868,6 +885,32 @@ class FilesystemProvider:
                             if Path(path).stem.casefold().replace("ё", "е").startswith(letter)]
                 if len(eligible) == 1:
                     return eligible[0]
+            if approximate:
+                # Never let an unbounded LLM argmax turn a missing name into an
+                # unrelated existing file. Exact matches above remain first.
+                from file_name_matching import match_names
+                from cpu_router import name_similarities
+                if matching_incomplete:
+                    raise AssistantError('Нельзя однозначно выбрать похожий файл: список файлов неполон. '
+                                         'Укажите точный путь или повторите проверку папки.', 404)
+                decision = match_names(requested, eligible, semantic_scorer=name_similarities)
+                if decision.status != 'missing':
+                    from workspace_repository_tools import RepositoryIgnore
+                    ignore = RepositoryIgnore(root, self._is_link)
+                    for option in decision.candidates[:20]:
+                        path = self._resolve(root, option.path)
+                        if not path.is_file() or ignore.ignored(path) or not is_workspace_document(path):
+                            raise AssistantError('Найденный файл больше недоступен. Повторите поиск.', 404)
+                    if decision.status == 'selected':
+                        return decision.candidates[0].path
+                    options = '\n'.join(f'- `{row.path}`' for row in decision.candidates[:20])
+                    notice = (f'\nПоказаны первые 20 из {len(decision.candidates)} совпадений.'
+                              if len(decision.candidates) > 20 else '')
+                    raise AssistantError('Найдены похожие файлы. Уточните, какой использовать:\n'
+                                         + options + notice, 409)
+                limit_notice = ' Поиск по сходству ограничен размером списка.' if decision.limited else ''
+                error = AssistantError if decision.limited else FileReferenceNotFound
+                raise error(f'Файл `{requested_label}` не найден.' + limit_notice, 404)
             similar = sorted(
                 eligible,
                 key=lambda path: (
@@ -914,7 +957,7 @@ class FilesystemProvider:
                 mentioned = [path for path in stem_matches if len(Path(path).stem) == longest]
         if len(mentioned) == 1:
             return mentioned[0]
-        if not mentioned and len(candidates) == 1:
+        if not approximate and not mentioned and len(candidates) == 1:
             return candidates[0]
         if len(mentioned) > 1:
             options = "\n".join(f"- `{path}`" for path in mentioned[:20])
@@ -1031,14 +1074,21 @@ class FilesystemProvider:
         eligible = [item for item in self.repository.indexed_files(workspace_id, relative_directory) if item.readable
                     and (source_scope is None or source_scope.contains(item.relative_path))]
         coverage.update(available=len(eligible), inspected=0, omitted=0, failed=0)
-        used = 0
-        found = 0
+        from workload_budget import ReadBudget
+        from llm_contract import check_execution
+        budget = ReadBudget(max_files, max_total_bytes)
+        coverage.update(read_attempts=0, read_source_bytes=0, extracted_bytes=0, budget_exhausted=False)
         for item in eligible:
+            check_execution()
             if exclude_paths and item.relative_path in exclude_paths:
                 continue
-            if found >= max_files:
+            if not budget.admit(item.size):
                 coverage['omitted'] += 1
+                coverage['read_attempts'] = budget.attempts
+                coverage['budget_exhausted'] = budget.exhausted
                 continue
+            coverage['read_attempts'] = budget.attempts
+            coverage['read_source_bytes'] = budget.source_bytes
             try:
                 token = workspace_text_cache_mode.set('read_only' if exclude_paths is None else 'bypass')
                 try:
@@ -1049,22 +1099,27 @@ class FilesystemProvider:
                 coverage['failed'] += 1
                 continue
             content_bytes = len(content.encode("utf-8"))
-            if used + content_bytes > max_total_bytes:
+            accepted = budget.accept_text(content_bytes)
+            coverage['extracted_bytes'] = budget.extracted_bytes
+            coverage['budget_exhausted'] = budget.exhausted
+            check_execution()
+            if not accepted:
                 coverage['omitted'] += 1
                 continue
             coverage['inspected'] += 1
             yield item.relative_path, content
-            used += content_bytes
-            found += 1
 
 
 _LIST_RE = re.compile(
     r"\b(?:покажи|перечисли|список)\b.*\b(?:файл|папк|директор|workspace|воркспейс)\w*\b|"
     r"\bкакие\s+(?:здесь\s+|тут\s+)?(?:файлы|папки)\b|"
-    r"\bчто\b.*\b(?:папк|директор|workspace|воркспейс)\w*\b|"
+    r"\bчто\s+(?:(?:там|есть|лежит|находится)\s+)?(?:в|внутри)\s+"
+    r"(?:(?:этой|рабочей|текущей|выбранной|данной)\s+)?(?:папк[еи]|директории|workspace|воркспейсе)\b|"
+    r"\bчто\s+(?:можешь|можете)\s+рассказать\s+о\s+(?:(?:этой|рабочей|текущей)\s+)?"
+    r"(?:папке|директории|workspace|воркспейсе)\b|"
     r"\b(?:открой|покажи)\w*\s+(?:папк|директор)\w*\b|"
     r"\b(?:list|show)\b.*\b(?:files|folders|directory|workspace)\b|"
-    r"\bwhat\b.*\b(?:directory|folder|workspace)\b",
+    r"\bwhat(?:\s+is|'s)?\s+(?:inside|in)\s+(?:(?:this|the|current)\s+)?(?:directory|folder|workspace)\b",
     re.IGNORECASE,
 )
 _READ_RE = re.compile(
@@ -1267,11 +1322,59 @@ class WorkspaceSkill:
 
     def clarification_result(self, workspace_id: str, unsupported=False) -> ToolResult:
         return ToolResult(success=True, tool=self.name, summary='Workspace intent needs clarification', data={
-            'final': ('Удалять, переименовывать и перемещать файлы в рабочей папке пока нельзя. '
+            'final': ('Для переноса скажите «Перенеси все PDF в папку Архив». '
+                      'Для переименования скажите «Переименуй файл старое.md в новое.md». Удаление недоступно. '
                       if unsupported else '') + 'Уточните, что нужно сделать: показать список файлов, прочитать конкретный файл, '
                      'найти последнюю версию или ответить на вопрос по содержимому? Укажите файл или папку, если это важно.',
             'context': '', 'results': [], 'strategy': 'WORKSPACE_CLARIFICATION', 'workspace_id': workspace_id,
         })
+
+    async def directory_inventory(self, inputs, execution, target):
+        workspace_id = inputs['workspace_id']
+        scope = inputs.get('_workspace_current_directory', '') if not target else target.replace('\\', '/')
+        try:
+            async with execution.action('LIST_DIRECTORY', {'workspace_id': workspace_id, 'path': scope}) as action:
+                try:
+                    listing = await asyncio.to_thread(self.filesystem.list_directory, workspace_id, scope)
+                except FileNotFoundError:
+                    if not target:
+                        raise
+                    resolved = await asyncio.to_thread(self.filesystem.find_directory, workspace_id, target, False)
+                    if not resolved or scope.casefold() not in {resolved.casefold(), Path(resolved).name.casefold()}:
+                        raise
+                    listing = await asyncio.to_thread(self.filesystem.list_directory, workspace_id, resolved)
+                entries = [entry for entry in listing.entries if not is_secret_file(entry.name)]
+                counts = Counter(entry.kind for entry in entries)
+                shown = entries[:10]
+                action.output = {'path': listing.path, 'entry_count': len(entries), 'shown': len(shown),
+                                 'truncated': listing.truncated}
+        except (FileNotFoundError, NotADirectoryError):
+            return ToolResult(success=True, tool=self.name, summary='Directory not found', data={
+                'final': 'Папка не найдена. Укажите её точное имя или относительный путь.',
+                'strategy': 'WORKSPACE_LIST', 'plan_status': 'WAITING_FOR_USER'})
+        except PermissionError:
+            return ToolResult(success=True, tool=self.name, summary='Directory unavailable', data={
+                'final': 'Укажите доступную папку внутри рабочей области.',
+                'strategy': 'WORKSPACE_LIST', 'plan_status': 'WAITING_FOR_USER'})
+        except AssistantError as exc:
+            if exc.status_code != 409:
+                raise
+            return ToolResult(success=True, tool=self.name, summary='Directory choices', data={
+                'final': str(exc), 'strategy': 'WORKSPACE_LIST', 'plan_status': 'WAITING_FOR_USER'})
+        label = listing.path or listing.workspace.name
+        count_label = f"{counts['directory']} папок, {counts['file']} файлов"
+        if counts['symlink']:
+            count_label += f", {counts['symlink']} ссылок"
+        answer = f'В папке «{label}» — {count_label}.' if not listing.truncated else (
+            f'В просмотренной части папки «{label}» — {count_label}. Список ограничен.')
+        if shown:
+            answer += '\n\n' + '\n'.join(f"    {entry.name}{'/' if entry.kind == 'directory' else ''}" for entry in shown)
+        if len(entries) > len(shown):
+            answer += f'\n\nПоказаны первые {len(shown)} позиций. Остальные доступны в списке файлов.'
+        if counts['file'] or counts['directory']:
+            answer += '\n\nЧтобы узнать содержание документов, попросите «Дай краткий обзор этой папки».'
+        return ToolResult(success=True, tool=self.name, summary='Directory inventory', data={
+            'final': answer, 'context': '', 'strategy': 'WORKSPACE_LIST', 'workspace_id': workspace_id})
 
     async def execute_agent_step(self, operation: str, inputs: dict, execution) -> ToolResult:
         """Granular operations used by the general dependency-aware agent executor."""
@@ -1382,7 +1485,7 @@ class WorkspaceSkill:
                     or _NAMED_FILE_RE.fullmatch((contextual_text or text).strip())
                     or _DISPLAY_FILE_RE.search(commands)
                     or _LIST_RE.search(commands)
-                    or self.requires_context(text))
+                    or references_active_file(text))
 
     def requires_context(self, text: str) -> bool:
         return bool(_SUMMARY_RE.search(text) or _DIRECTORY_ANALYZE_RE.search(text)
@@ -1420,6 +1523,14 @@ class WorkspaceSkill:
         label = next(iter(labels))
         folder = re.search(r'\s+в\s+(?:папк|директор)\w*\s+.+$', text, re.I)
         return f'Прочитай файл {label}' + (folder.group(0) if folder else '')
+
+    def numbered_file_family(self, target: str, workspace_id: str) -> bool:
+        if not re.search(r'\d+\s*$', target):
+            return False
+        family = re.sub(r'\s*\d+\s*$', '', target.casefold()).strip()
+        return bool(family and any(
+            re.sub(r'\s*\d+\s*$', '', Path(item.name).stem.casefold()).strip() == family
+            for item in self.repository.indexed_files(workspace_id) if item.readable))
 
     def relevant_context(self, question: str, workspace_id: str | None = None,
                           broad: bool = False, max_characters: int | None = None,
@@ -1714,11 +1825,10 @@ class WorkspaceSkill:
                     # numbered document family before attempting file resolution.
                     file_hint = bool(re.search(r'\b(?:файл|документ|заметк)\w*\b|'
                         r'\.(?:md|txt|pdf|docx|json|ya?ml|csv|py|js|ts)\b', question, re.I))
-                    family = re.sub(r'\s*\d+\s*$', '', display_target.casefold()).strip(' "\'«»`')
-                    numbered_family = bool(re.search(r'\d+\s*$', display_target) and any(
-                        re.sub(r'\s*\d+\s*$', '', Path(item.name).stem.casefold()).strip() == family
-                        for item in self.repository.indexed_files(workspace.id) if item.readable))
+                    numbered_family = self.numbered_file_family(display_target, workspace.id)
                     if not file_hint and not numbered_family:
+                        from task_policy import ensure_answer_policy
+                        await ensure_answer_policy(execution, inputs.get('model', 'BALANCED'))
                         budget = inputs.get('_response_budget') or self.response_budget(question, inputs.get('model', 'BALANCED'))
                         matches = await asyncio.to_thread(self.relevant_context, question, workspace.id,
                             False, budget.max_source_characters, inputs.get('_workspace_active_file', ''),
@@ -1761,6 +1871,8 @@ class WorkspaceSkill:
             elif decision.operation != 'list_directory':
                 if decision.route.value in {'GENERAL_CHAT', 'DOCUMENT_LIBRARY'}:
                     return self.clarification_result(workspace.id)
+                from task_policy import ensure_answer_policy
+                await ensure_answer_policy(execution, inputs.get('model', 'BALANCED'))
                 budget = inputs.get('_response_budget') or self.response_budget(question, inputs.get('model', 'BALANCED'))
                 try:
                     matches = await asyncio.to_thread(self.relevant_context, question, workspace.id,
@@ -1876,6 +1988,10 @@ class WorkspaceSkill:
                         self.filesystem.find_text_file,workspace.id, question, profile,
                         inputs.get("_workspace_current_directory", ""))
                     action.output = {"path": relative_path}
+            except FileReferenceNotFound as exc:
+                result = self.resolution_error_result(str(exc), workspace.id, question)
+                result.data['file_reference_missing'] = True
+                return result
             except AssistantError as exc:
                 if exc.status_code in {404, 409}:
                     return self.resolution_error_result(str(exc), workspace.id, question)
@@ -1899,6 +2015,8 @@ class WorkspaceSkill:
             })
         matches = inputs.get("_workspace_matches") or []
         if matches:
+            from task_policy import ensure_answer_policy
+            await ensure_answer_policy(execution, inputs.get('model', 'BALANCED'))
             budget = inputs.get("_response_budget") or self.response_budget(
                 inputs.get("question", ""),
                 getattr(inputs.get("model"), "value", inputs.get("model")),
@@ -1959,10 +2077,14 @@ class WorkspaceSkill:
             profile = model.value if hasattr(model, "value") else model
             context = "\n\n".join(context_parts)
             generation_context = context
+            generation_blocks = list(context_parts)
             from evidence_calculations import source_calculations
             numeric_context = source_calculations(sources)
             if numeric_context:
                 generation_context += '\n\nВычисленные числовые подсказки по источникам: суммы указаны для конкретных колонок и групп строк; UTC-сравнение условно на одну дату исходника. Выбери только нужную вопросу группу и проверь даты и события по тексту; эти подсказки не являются новыми цитатами.\n' + json.dumps(numeric_context, ensure_ascii=False)
+                # Calculations depend on the whole source set; never detach
+                # their hints from the evidence used to compute them.
+                generation_blocks = [generation_context]
             from answer_review import contextual_review_enabled, review_answer
             from settings import VERIFIER_ENABLED
             contextual_review = VERIFIER_ENABLED and contextual_review_enabled()
@@ -1979,14 +2101,18 @@ class WorkspaceSkill:
                                 without_suggested_self_examples(s['text']) if exclude_examples else s['text'],
                                 soft_lines=str(s['metadata']['source']).casefold().endswith('.pdf')))
                                for s in sources]
-                    generation_context = '\n\n'.join(f"Файл {s['metadata']['source']}:\n{text}"
-                                                       for s,text in focused if text)
+                    generation_blocks = [f"Файл {s['metadata']['source']}:\n{text}" for s,text in focused if text]
+                    generation_context = '\n\n'.join(generation_blocks)
                     if not generation_context:
                         generation_context = ('Прямых сведений о предмете вне примеров для проговаривания не найдено.'
                                               if exclude_examples else context)
+                        generation_blocks = [generation_context]
             history_messages = []
             for notice in origin_notices:
                 if notice not in generation_context:generation_context += '\n\n'+notice
+            if origin_notices:
+                # Provenance must remain attached to its source, even on overflow.
+                generation_blocks = [generation_context]
             history_used = 0
             reference_turns = []
             for message in reversed((inputs.get("_chat_history") or [])[-10:] if inputs.get("_depends_on_history") else []):
@@ -2062,6 +2188,8 @@ class WorkspaceSkill:
                     relation_focus = (bool(re.match(r'^(?:чего|чей|чья|чь[её]|чьи|кому|кем|кого|чему)\b',
                         strip_dialogue_prefix(inputs['question']),re.I))
                         or is_narrow_confirmation(contract.question if contract else inputs['question'])) and budget.detail.value=='BRIEF'
+                    generation_prefix = (f"Текущий вопрос: {inputs['question']}\nСамостоятельная формулировка: "
+                        f"{inputs.get('_retrieval_question', inputs['question'])}\n\nФрагменты источников по предмету вопроса:\n")
                     generation_messages = [
                         {"role": "system", "content": (
                             "Ответь на текущий вопрос только по файлам активной локальной папки. "
@@ -2095,7 +2223,7 @@ class WorkspaceSkill:
                                if budget.detail.value == 'NORMAL' and requests_source_overview(inputs['question']) else "")
                         )},
                         *history_messages,
-                        {"role": "user", "content": f"Текущий вопрос: {inputs['question']}\nСамостоятельная формулировка: {inputs.get('_retrieval_question', inputs['question'])}\n\nФрагменты источников по предмету вопроса:\n{generation_context}"
+                        {"role": "user", "content": generation_prefix + generation_context
                          + (f"\n\nОтветь на уточнение: {inputs.get('_retrieval_question', inputs['question'])}\n"
                              "Назови только запрошенную принадлежность или участника."
                             if relation_focus else "")},
@@ -2150,7 +2278,27 @@ class WorkspaceSkill:
                             'Передавай личные слова как слова автора; свойства адресата не переноси '
                             'на говорящего или пользователя чата. Сохрани время действия. '
                             'Явный формат и запрошенная подробность имеют приоритет.')
-                    generated = await asyncio.to_thread(get_llm_provider().generate, generation_messages,
+                    from prompt_budget import select_source_blocks
+                    provider = get_llm_provider()
+                    counter = getattr(provider, 'count_prompt', None)
+                    generation_selection = None
+                    if callable(counter):
+                        suffix = generation_messages[-1]['content'][len(generation_prefix) + len(generation_context):]
+                        def render_blocks(blocks):
+                            return [*generation_messages[:-1], {'role': 'user', 'content':
+                                generation_prefix + '\n\n'.join(blocks) + suffix}]
+                        deployment = get_profile(profile)
+                        generation_selection = await asyncio.to_thread(select_source_blocks,
+                            generation_blocks, render_blocks, deployment.context_size, budget.max_output_tokens,
+                            lambda rows: counter(rows, deployment.alias, deployment.thinking))
+                        generation_messages = generation_selection.messages
+                        generation_context = '\n\n'.join(generation_blocks[:generation_selection.selected_count])
+                        for source in sources:
+                            source['metadata']['prompt_coverage'] = {
+                                'selected_blocks': generation_selection.selected_count,
+                                'omitted_blocks': generation_selection.omitted_count,
+                                'review_uses_full_sources': True}
+                    generated = await asyncio.to_thread(provider.generate, generation_messages,
                         profile=profile, max_tokens=budget.max_output_tokens,
                         temperature=0)
                     answer = generated.text
@@ -2166,13 +2314,23 @@ class WorkspaceSkill:
                                  "detail": budget.detail.value, "coverage": budget.coverage.value,
                                  "budget_reason": budget.reason, "draft": draft_answer,
                                  "finish_reason": getattr(getattr(generated, 'metrics', None), 'finish_reason', None)}
+                if not guided_generation and generation_selection is not None:
+                    action.output['prompt_coverage'] = sources[0]['metadata']['prompt_coverage']
+                    action.output['generation_block_hashes'] = [hashlib.sha256(block.encode('utf-8')).hexdigest()
+                        for block in generation_blocks[:generation_selection.selected_count]]
             revision = None
             checking_question = inputs.get('_retrieval_question', inputs['question'])
+            from answer_publication import preserve_answer
+            answer_data = {'final': answer, 'draft': draft_answer, 'context': context, 'results': sources,
+                           'strategy': 'WORKSPACE_QA', 'workspace_id': workspace.id}
+            preserve_answer(execution, inputs['question'], answer_data, contextual=contextual_review)
             if inputs.get('use_multi_agent') and not inputs.get('live_mode') and answer.strip():
                 from answer_editing import edit_sourced_answer
                 revision = await edit_sourced_answer(checking_question, answer, context, profile, execution,
                                                     max_output_tokens=budget.max_output_tokens)
                 answer = revision['final']
+                answer_data.update(final=answer, edited=revision['edited'], enhanced=revision['enhanced'])
+                preserve_answer(execution, inputs['question'], answer_data, contextual=contextual_review)
             verification = None
             async with execution.action("VERIFY_RESPONSE") as action:
                 if contextual_review:
@@ -2205,6 +2363,8 @@ class WorkspaceSkill:
                                  'verification': verification.model_dump(mode='json') if verification else None,
                                  'evidence_audits': ((verification.review_details or {}).get('evidence_audits', [])
                                      if contextual_review and verification else service.audit_records if service else [])}
+            answer_data.update(final=answer, verification=verification)
+            preserve_answer(execution, inputs['question'], answer_data, contextual=contextual_review)
             if contextual_review:
                 # Source review is advisory: no fact-only synthesis, quote-only
                 # fallback, or blanket replacement of an unfinished check.
@@ -2227,6 +2387,8 @@ class WorkspaceSkill:
                                f"{coverage.get('available', 0)} доступных файлов; ответ основан на "
                                f"{len(sources)} выбранных источниках. Полный обзор папки не выполнен.")
                 verification = verification.model_copy(update={'checked_answer': answer}) if verification else None
+                answer_data.update(final=answer, verification=verification)
+                preserve_answer(execution, inputs['question'], answer_data, contextual=contextual_review)
                 async with execution.action('FINALIZE_RESPONSE') as action:
                     action.output = {'answer': answer,
                         'verification': verification.model_dump(mode='json') if verification else None}

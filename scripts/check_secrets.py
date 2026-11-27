@@ -1,4 +1,4 @@
-"""Check tracked source files without ever printing a matched credential."""
+"""Check source files eligible for publication without printing credential values."""
 from pathlib import Path
 import re
 import subprocess
@@ -12,7 +12,10 @@ PATTERNS = (
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    result = subprocess.run(['git', 'ls-files', '-z'], cwd=root, capture_output=True, check=True)
+    result = subprocess.run(
+        ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+        cwd=root, capture_output=True, check=True,
+    )
     found = []
     for name in result.stdout.decode('utf-8').split('\0'):
         path = root / name
@@ -22,10 +25,10 @@ def main():
         if any(pattern.search(content) for pattern in PATTERNS):
             found.append(name)
     if found:
-        print('Credential-like material found in tracked files; values are redacted:')
+        print('Credential-like material found in source candidates; values are redacted:')
         print('\n'.join(found))
         return 1
-    print('PASS: no credential material matched in tracked source files (Git history was not rewritten).')
+    print('PASS: no credential pattern matched in source candidates up to 2 MiB (working tree only).')
     return 0
 
 

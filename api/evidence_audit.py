@@ -3,10 +3,18 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Literal
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+
+class AuditProtocolError(ValueError):
+    """A fixed diagnostic code, never model output or source text."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def _quote_reference_sources(sources, quote, *, sentence_ids=False):
@@ -155,14 +163,14 @@ def _comparison_schema(compact=False, literal_predicate=False, predicate_ids=Non
 def _decode_comparison(row, compact=False, predicates=None):
     required = set(_WIRE_FIELDS.values() if compact else _WIRE_FIELDS)
     if not isinstance(row, dict) or not required.issubset(row):
-        raise ValueError('Evidence audit omitted required comparison fields')
+        raise AuditProtocolError('missing_comparison_fields')
     data = {key: row[wire] for key, wire in _WIRE_FIELDS.items()} if compact else dict(row)
     if predicates is not None:
         ids = data['source_predicate']
         if (not isinstance(ids,list) or not 1<=len(ids)<=8
                 or any(not isinstance(key,str) or key not in predicates for key in ids)
                 or len(set(ids))!=len(ids)):
-            raise ValueError('Evidence audit selected an unknown or unauthorized predicate ID')
+            raise AuditProtocolError('unauthorized_predicate_id')
         data['source_predicate'] = ' … '.join(predicates[key].strip() for key in ids)
     if compact:
         data['claim_modality'] = _MODALITIES[data['claim_modality']]
@@ -170,14 +178,14 @@ def _decode_comparison(row, compact=False, predicates=None):
         data['source_subject_kind'] = _KINDS[data['source_subject_kind']]
     for key in ('relevant_to_question', 'same_subject', 'same_predicate', 'same_modality'):
         if type(data[key]) is not bool:
-            raise ValueError('Evidence comparison requires boolean verdicts')
+            raise AuditProtocolError('non_boolean_verdict')
     for key in ('claim_subject','source_subject'):
         subject=data[key]
         if len(subject)>80 and len(subject.split())>10 and re.match(
                 r'^(?:В\s+(?:заметк|документ|текст|письм|источник)|Согласно\s+)',subject,re.I):
             # A copied clause is not an extracted participant. An invalid
             # batch gets the existing isolated fallback, never a false proof.
-            raise ValueError('Evidence audit copied a document-report clause into its subject')
+            raise AuditProtocolError('copied_subject_clause')
     return EvidenceRelation.model_validate(data)
 
 
@@ -626,6 +634,7 @@ class EvidenceAuditor:
     def __init__(self, client, bounded_sources):
         self.client = client
         self.bounded_sources = bounded_sources
+        self.batch_failures = []
 
     def compact_transport(self):
         from settings import EVIDENCE_AUDIT_COMPACT
@@ -861,11 +870,14 @@ class EvidenceAuditor:
         """
         outcomes = []
         from llm_contract import GenerationDeadlineExceeded
+        from pydantic import ValidationError
         from settings import EVIDENCE_AUDIT_BATCH_SIZE
+        self.batch_failures = []
         size = EVIDENCE_AUDIT_BATCH_SIZE
         for offset in range(0, len(claims), size):
             group = claims[offset:offset + size]
             if len(group) == 2 and getattr(self.client, 'supports_batch_evidence', False):
+                started = time.perf_counter()
                 try:
                     outcomes.extend(self._batch(group, sources, model, **options))
                     continue
@@ -874,7 +886,17 @@ class EvidenceAuditor:
                     raise
                 except Exception as exc:
                     # Cancellation derives from BaseException and propagates.
-                    logger.info('Batch evidence audit fell back to single checks: %s', type(exc).__name__)
+                    reason = (exc.code if isinstance(exc, AuditProtocolError) else
+                              'invalid_comparison' if isinstance(exc, ValidationError) else
+                              'invalid_json' if isinstance(exc, json.JSONDecodeError) else
+                              'batch_exception')
+                    failure = {'reason': reason, 'error_type': type(exc).__name__,
+                               'claim_indexes': list(range(offset, offset + len(group))),
+                               'elapsed_ms': round((time.perf_counter() - started) * 1000, 3)}
+                    self.batch_failures.append(failure)
+                    # Do not log str(exc): validation/transport errors can quote private data.
+                    logger.info('Batch evidence audit fell back to single checks: %s',
+                                json.dumps(failure))
             for claim in group:
                 auditor = EvidenceAuditor(self.client, self.bounded_sources)
                 try:
@@ -893,7 +915,7 @@ class EvidenceAuditor:
             cited = [{'chunk_id': s['chunk_id'], 'text': self.source_context(s['text'], claim.evidence_quote)}
                      for s in sources if s['chunk_id'] in claim.source_chunk_ids]
             if not _quote_source_ids(claim.evidence_quote, {s['chunk_id']: s['text'] for s in cited}):
-                raise ValueError('Missing batch evidence')
+                raise AuditProtocolError('missing_batch_evidence')
             documentary = is_document_report(claim.text)
             packets.append({'id': str(index), 'claim': claim.text, 'quote': claim.evidence_quote,
                             'basis': claim.basis, 'sources': cited,
@@ -926,10 +948,10 @@ class EvidenceAuditor:
         output = min(profile.max_tokens, 1400 if think else 1000)
         counter = getattr(self.client, 'count_prompt', None)
         if not callable(counter):
-            raise ValueError('Batch audit requires exact prompt budgeting')
+            raise AuditProtocolError('missing_prompt_counter')
         count = counter(messages, profile.alias, think)
         if not isinstance(count, int) or count + output + 32 > profile.context_size:
-            raise ValueError('Batch evidence does not fit context')
+            raise AuditProtocolError('batch_context_overflow')
         relation = _comparison_schema(compact, self.literal_predicate(),predicates)
         relation['required'] = list(relation['properties']) + ['id']
         relation['properties']['id'] = {'type': 'string', 'enum': ['0', '1']}
@@ -938,6 +960,22 @@ class EvidenceAuditor:
         schema = {'type': 'object', 'additionalProperties': False, 'required': ['assessments'],
                   'properties': {'assessments': {'type': 'array', 'minItems': 2, 'maxItems': 2,
                                                  'items': relation}}}
+        if predicates is not None:
+            # Native grammar fixes both position/ID and per-claim authority before
+            # sampling. A shared enum allowed foreign quote IDs and duplicate IDs,
+            # needlessly spending a batch call before the isolated fallback.
+            relations = []
+            for item in items:
+                allowed_predicates = {key: predicates[key] for key in item['quote_ids']}
+                isolated = _comparison_schema(compact, self.literal_predicate(), allowed_predicates)
+                isolated['properties'] = {'id': {'type': 'string', 'const': item['id']},
+                                          **isolated['properties']}
+                isolated['required'] = list(isolated['properties'])
+                relations.append(isolated)
+            # maxItems forbids a tail. Avoid boolean items: the bundled server's
+            # schema parser accepts prefixItems but requires object-valued items.
+            schema['properties']['assessments'] = {'type': 'array', 'minItems': 2, 'maxItems': 2,
+                                                  'prefixItems': relations}
         response = self.client.structured_generate(profile=model, messages=messages, schema=schema,
             thinking=think, temperature=0, max_tokens=output,
             **({'reasoning_budget_tokens': 256} if think else {}))
@@ -946,16 +984,16 @@ class EvidenceAuditor:
             raise StructuredOutputTruncated('Batch evidence comparison output truncated')
         rows = json.loads(response.text)['assessments']
         if len(rows) != 2 or {r.get('id') for r in rows} != {'0', '1'}:
-            raise ValueError('Batch audit omitted or duplicated a claim')
+            raise AuditProtocolError('missing_or_duplicate_claim_id')
         # Validate the entire response before using a single assessment.
         if any(not set(relation['required']).issubset(r) for r in rows):
-            raise ValueError('Batch audit omitted comparison fields')
+            raise AuditProtocolError('missing_comparison_fields')
         allowed = ({item['id']:{key:predicates[key] for key in item['quote_ids']} for item in items}
                    if predicates is not None else {})
         assessments = {r['id']: _decode_comparison(r, compact,allowed.get(r['id'])) for r in rows}
         if (packets[0]['claim'] != packets[1]['claim'] and packets[0]['quote'] != packets[1]['quote']
                 and assessments['0'] == assessments['1']):
-            raise ValueError('Batch audit copied the same comparison across distinct claims and quotes')
+            raise AuditProtocolError('copied_comparison')
         results = []
         for packet, claim in zip(packets, claims):
             auditor = EvidenceAuditor(self.client, self.bounded_sources)

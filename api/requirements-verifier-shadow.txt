@@ -1,0 +1,8 @@
+# Optional development-only CPU worker; not required by the application/installer.
+# Install CPU torch separately if absent; do not replace an existing torch build.
+torch==2.11.0
+transformers==5.8.0
+peft==0.21.2
+accelerate==1.13.0
+safetensors==0.7.0
+huggingface-hub==1.7.2

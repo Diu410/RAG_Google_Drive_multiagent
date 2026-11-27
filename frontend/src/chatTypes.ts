@@ -16,6 +16,8 @@ export type Verification = {
   checked_answer?: string | null;
   answer_scope?: string | null;
   review_mode?: string | null;
+  review_details?: { native_verifier?: { enabled: boolean; experimental: boolean;
+    attempted: number; replaced: number; fallback: number; total_seconds?: number; notice: string } } | null;
   source_chunk_ids: string[];
   unsupported_claims: string[];
   conflicting_claims: string[];

@@ -27,4 +27,7 @@ function DesktopBootstrap(){
 }
 
 const desktop='__TAURI_INTERNALS__' in window;
-createRoot(document.getElementById('root')!).render(desktop?<DesktopBootstrap/>:<App/>);
+createRoot(document.getElementById('root')!).render(desktop?<DesktopBootstrap/>:
+  <main className="startup-screen"><section><h1>Фортуна — настольное приложение</h1>
+    <p>Запустите Фортуну через ярлык приложения. Работа в браузере не поддерживается.</p>
+  </section></main>);

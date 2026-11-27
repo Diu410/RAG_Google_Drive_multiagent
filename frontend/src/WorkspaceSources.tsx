@@ -60,9 +60,14 @@ export function AnswerSources({sources, context}: {sources?: SearchResult[]; con
   // Older chats have only the flattened context. Never show both versions of
   // the same evidence, and retain library sources as well as workspace sources.
   const excerpts = [...new Map((sources || []).map(source => [source.chunk_id, source])).values()];
+  const limited = excerpts.some(source => {
+    const coverage = source.metadata.prompt_coverage as {omitted_blocks?: number; omitted_chunks?: number} | undefined;
+    return coverage && ((coverage.omitted_blocks || 0) > 0 || (coverage.omitted_chunks || 0) > 0);
+  });
   if (!excerpts.length && !context) return null;
   return <details className="workspace-sources">
     <summary>Источники ответа{excerpts.length ? ` · ${excerpts.length}` : ''}</summary>
+    {limited && <p>Объём найденного контекста превышал доступное окно модели. При подготовке текста использована часть фрагментов.</p>}
     {excerpts.length ? excerpts.map(source => <SourceExcerpt key={source.chunk_id} source={source} />) : <pre>{context}</pre>}
   </details>;
 }

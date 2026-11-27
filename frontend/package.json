@@ -4,9 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
+    "desktop:ui": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host 127.0.0.1",
     "desktop:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "desktop:prepare": "powershell -ExecutionPolicy Bypass -File scripts/build-sidecar.ps1",
     "desktop:build": "npm run desktop:prepare && tauri build"

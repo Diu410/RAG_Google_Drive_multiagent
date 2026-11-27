@@ -7,7 +7,7 @@ type ModelStatus = { message: string; default_profile?: string; ready?: boolean;
   chat_models?: ChatModel[]; selected_model_id?: string | null };
 
 export function useModelStatus() {
-  const [model, setModel] = useState('BALANCED');
+  const [model, setModel] = useState('FAST');
   const [modelStatus, setModelStatus] = useState('');
   const [chatModels, setChatModels] = useState<ChatModel[]>([]);
   const [selectedChatModel, setSelectedChatModel] = useState('');

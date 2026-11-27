@@ -28,6 +28,10 @@ class MemoryView:
     previous_answer: str = ''
 
 
+HISTORY_COMPACTION_TOKENS = 1536
+RECENT_MESSAGES = 4
+
+
 _RESTRICTION=re.compile(r"\b(?:не|нельзя|никогда|только|обязательно|всегда|сохрани|оставь|без|"
     r"теперь|вместо|отменяю|don't|do\s+not|must|never|only|keep|instead)\b",re.I)
 
@@ -157,6 +161,9 @@ class ConversationMemory:
         child=GenerationScope(parent.task_id if parent else 'context-compaction',
             cancelled=parent.cancelled if parent else Event(),
             deadline=min(parent.deadline or float('inf'),time.perf_counter()+12) if parent else time.perf_counter()+12)
+        if parent:
+            child.usage = parent.usage
+            child.max_model_calls = parent.max_model_calls
         token=current_scope.set(child)
         try:
             response=client.structured_generate(messages=messages,schema=schema,profile=model,
@@ -184,7 +191,8 @@ class ConversationMemory:
             return len(value.encode('utf-8'))+32
         question_tokens=count(question)
         available=profile.context_size-min(profile.max_tokens,768)-512-question_tokens
-        limit=min(max(256,int(profile.context_size*.28)),available)
+        threshold=min(HISTORY_COMPACTION_TOKENS, profile.context_size * 3 // 8)
+        limit=min(threshold,available)
         if limit<96:raise MemoryBudgetExceeded('Текущий запрос не оставляет места для контекста диалога.')
         records=[]
         after=state['cursor']
@@ -214,15 +222,22 @@ class ConversationMemory:
         if terms:
             recalled=self.loader(session,0,4,scope_key=scope_key,include_legacy=legacy,epoch=epoch,terms=terms)
         selected=state.get('selected',[])
-        before=count(json.dumps(_pack_history(pins,selected,records,terms),ensure_ascii=False))
-        recent_count=4  # Keep two recent exchanges, not only the immediately preceding answer.
-        compact=self.enabled and before>limit and len(records)>recent_count
+        # Keep the recent tail available, but count its original tokens once
+        # per compaction cycle. A long new question only narrows prompt packing.
+        counted_through=state.get('counted_through')
+        if counted_through is None:
+            # Older checkpoints kept the next two exchanges after the cursor.
+            retained=records[:RECENT_MESSAGES] if version else []
+            counted_through=retained[-1]['position'] if retained else state['cursor']
+        added=[m['content'] for m in records if m['position']>counted_through]
+        before=count('\n\n'.join(added)) if added else 0
+        compact=self.enabled and before>=threshold and len(records)>RECENT_MESSAGES
         mode='UNCHANGED'
         candidates=[]
         new_state=None
         if compact:
             if progress:progress('Сжимаю старую часть диалога; оригиналы сохраняются.')
-            older=records if backlog else records[:-recent_count]
+            older=records if backlog else records[:-RECENT_MESSAGES]
             candidates=list({p['id']:p for p in selected+passages(older) if not p['restriction']}.values())
             try:
                 ids,mode=self._select(candidates,model)
@@ -235,23 +250,21 @@ class ConversationMemory:
                 # never turns invented prose into a saved memory fact.
                 selected=candidates[-6:]
                 mode='EXTRACTIVE_FALLBACK'
-            new_state={'cursor':older[-1]['position'],'selected':selected,'pins':list(pins.values())}
-            records=latest[-recent_count:] if backlog else records[-recent_count:]
+            new_state={'cursor':older[-1]['position'],'counted_through':records[-1]['position'],
+                       'selected':selected,'pins':list(pins.values())}
+            records=latest[-RECENT_MESSAGES:]
         tail=[dict(m) for m in records]
         tail_ids={m['id'] for m in tail}
         extra=[dict(m) for m in recalled if m['id'] not in tail_ids]
         pruned=False
-        for message in extra+tail:
-            if message['role']=='assistant' and len(message['content'])>900:
-                message['content']=_excerpt(message['content'],900,terms)
-                pruned=True
         memory=list(selected)
         def pack():
             return _pack_history(pins,memory,extra+tail,terms)
         history=pack()
+        packed_tokens=count(json.dumps(history,ensure_ascii=False))
         # Prune bulky old answers first; exact restrictions stay outside this
         # pruning. A literal "save previous answer" uses previous_answer above.
-        while count(json.dumps(history,ensure_ascii=False))>limit:
+        while packed_tokens>limit:
             choices=[m for m in extra+tail if len(m['content'])>320]
             if choices:
                 chosen=max(choices,key=lambda m:(m['role']=='assistant',len(m['content'])))
@@ -263,6 +276,7 @@ class ConversationMemory:
             elif tail:tail.pop(0);pruned=True
             else:raise MemoryBudgetExceeded('Дословные ограничения не помещаются в контекст; исходный диалог сохранён.')
             history=pack()
+            packed_tokens=count(json.dumps(history,ensure_ascii=False))
         scope=current_scope.get()
         if scope and scope.cancelled.is_set():raise GenerationCancelled()
         committed=False
@@ -270,10 +284,10 @@ class ConversationMemory:
             # The checkpoint saves all selected quotes, not only the subset
             # this particular prompt could pack beside the recent tail.
             committed=self._save(session,scope_key,epoch,new_state,version)
-        packed_tokens=count(json.dumps(history,ensure_ascii=False))
         for m in history:m['_context_selected']=True
         info={'compacted':committed,'version':version+int(committed),'mode':mode,
             'before_tokens':before,'after_tokens':packed_tokens,
+            'compaction_threshold_tokens':threshold,
             'history_budget_tokens':limit,'tokenizer':'EXACT' if exact and getattr(client,'_tokenizer_available',True) else 'UTF8_UPPER_BOUND',
             'pruned':pruned,'constraint_count':len(pins),'archive_preserved':True,'backlog_remaining':backlog}
         return MemoryView(history,info,previous)

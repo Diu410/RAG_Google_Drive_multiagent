@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import BoundedSemaphore
 from functools import wraps
+from llm_contract import check_execution, current_scope
 
 MAX_EXTRACTED_CHARACTERS = int(os.getenv('MAX_EXTRACTED_CHARACTERS', '2000000'))
 MAX_DOCX_XML_BYTES = int(os.getenv('MAX_DOCX_XML_BYTES', str(16 * 1024 * 1024)))
@@ -24,6 +25,7 @@ class IncompleteExtractionError(ValueError):
 
 
 def check_extraction_budget(characters=0):
+    check_execution()
     deadline = _deadline.get()
     if deadline is not None and time.monotonic() >= deadline:
         raise ExtractionLimitError('Document extraction time limit exceeded')
@@ -37,9 +39,17 @@ def extraction_budget():
         check_extraction_budget()
         yield
         return
-    if not _slots.acquire(timeout=5):
-        raise ExtractionLimitError('Document extraction is busy; retry later')
-    token = _deadline.set(time.monotonic() + EXTRACTION_SECONDS)
+    waiting_until = time.monotonic() + 5
+    while True:
+        check_execution()
+        if _slots.acquire(timeout=.05):
+            break
+        if time.monotonic() >= waiting_until:
+            raise ExtractionLimitError('Document extraction is busy; retry later')
+    scope = current_scope.get()
+    remaining = scope.remaining_seconds() if scope else None
+    seconds = min(EXTRACTION_SECONDS, remaining) if remaining is not None else EXTRACTION_SECONDS
+    token = _deadline.set(time.monotonic() + seconds)
     try:
         yield
         check_extraction_budget()

@@ -28,6 +28,15 @@ export default function SafeMarkdown({ children }: { children: string }) {
   return (
     <FormulaBoundary raw={children}>
       <Markdown
+        components={{
+          // Source/model URLs must never cause automatic requests (including
+          // same-origin API GETs). Do not spread src/srcSet or create a link.
+          img: ({ alt }) => (
+            <span className="markdown-image-placeholder">
+              [Изображение не загружено{alt ? `: ${alt}` : ""}]
+            </span>
+          ),
+        }}
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[
           [

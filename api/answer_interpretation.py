@@ -4,7 +4,7 @@ import json
 
 from answer_review import _sources
 from evidence_audit import EvidenceAuditor
-from llm_contract import current_scope
+from llm_contract import current_scope, GenerationDeadlineExceeded
 from model_profiles import get_profile
 from pydantic_models import VerificationClaim
 from verifier import Verifier
@@ -134,7 +134,8 @@ async def append_interpretation(data, contract, model, execution):
                                   'factual_status':verification.status}})
             data['verification'] = verification
     except Exception as exc:
-        data['interpretation'] = {'status':'UNAVAILABLE','reason':type(exc).__name__}
+        data['interpretation'] = {'status':'UNAVAILABLE','reason':
+            'TIME_BUDGET' if isinstance(exc, GenerationDeadlineExceeded) else type(exc).__name__}
         data['final'] += '\n\nЗапрошенную интерпретацию не удалось подготовить с проверенными основаниями; догадку без проверки не добавляю.'
         if data.get('verification'):
             data['verification'] = data['verification'].model_copy(update={'checked_answer':data['final']})

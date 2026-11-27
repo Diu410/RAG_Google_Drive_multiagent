@@ -21,6 +21,44 @@ def _unquote(value):
     return value.strip().strip('«»"`')
 
 
+_NAMED_LITERAL = re.compile(
+    r'(?:создай|сделай|сохрани)(?:те)?\s+(?:файл\s+(?:в формате\s+)?|(?:новый\s+)?)'
+    r'(pdf|docx|md|txt|csv|tsv|html)(?:[- ](?:файл|документ))?\s*[,;]?\s*'
+    r'(?:назови(?:\s+его)?|с\s+именем|под\s+именем)\s+'
+    r'(«[^»\r\n]+»|"[^"\r\n]+"|[^,;«»"\r\n]+?)'
+    r'\s*[,;]?\s*(?:и\s+)?(?:напиши(?:\s+(?:в него|в нём|в нем|туда))?|'
+    r'запиши(?:\s+(?:в него|туда))?|с\s+текстом)\s*(.*)', re.I | re.S)
+
+
+def _named_literal_document(question):
+    match = _NAMED_LITERAL.fullmatch(question)
+    if not match:
+        return None
+    extension, path, payload = match.groups()
+    path = _unquote(path).strip('“”')
+    if not path or len(path) > 500:
+        return None
+    if not Path(path).suffix:
+        path += '.' + extension.casefold()
+    command = {'operation': 'create_document', 'path': path, '_explicit_filename': True}
+    quoted = quoted_literal(payload)
+    if quoted is not None:
+        command['text'] = quoted
+    elif payload.startswith(':') and payload[1:].strip() and not payload[1:].lstrip().startswith(('"', '«', '“', chr(96))):
+        command['text'] = payload[1:].strip()
+    else:
+        command['needs_literal_text'] = True
+    return command
+
+
+def quoted_literal(text):
+    match = re.fullmatch(r'\s*[:—]?\s*' + _QUOTED + r'\s*[.!]?\s*', text, re.S)
+    if match:
+        return next(value for value in match.groups() if value is not None)
+    smart = re.fullmatch(r'\s*[:—]?\s*“([^”]*)”\s*[.!]?\s*', text, re.S)
+    return smart[1] if smart else None
+
+
 async def _file_call(function, *args, **kwargs):
     try:
         return await asyncio.to_thread(function, *args, **kwargs)
@@ -44,6 +82,9 @@ def parse_local_command(question):
     visible = command_text(question).strip()
     if re.match(r'^(?:не\b|как\b|объясни\b|do not\b|how\b)', visible):
         return None
+    named = _named_literal_document(question)
+    if named:
+        return named
     if re.fullmatch(r'(?:/repo|обзор\s+репозитория|покажи\s+структуру\s+(?:репозитория|проекта))[.!? ]*', visible):
         return {'operation': 'repository_overview'}
     match = re.fullmatch(r'(?:прочитай|покажи)\s+строки\s+(\d+)\s*[-–—]\s*(\d+)\s+(?:файла|в\s+файле)\s+(.+?)\s*', question.strip(), re.I)
@@ -165,6 +206,10 @@ class LocalToolsSkill:
             return self._clarify(question,inputs,'Уточнение не разрешает другую операцию. Укажите отдельную новую просьбу.')
         if not command and not allowed:
             return None
+        if command and command.get('needs_literal_text'):
+            command.pop('needs_literal_text')
+            return self._clarify(question, inputs, 'Ответьте точным текстом в закрытых кавычках.',
+                                 'literal_text', command)
         if not command:
             try:
                 async with execution.action('RESOLVE_LOCAL_TOOL', {'allowed_operations':sorted(allowed)}) as action:
@@ -196,7 +241,8 @@ class LocalToolsSkill:
                 return self._clarify(question,inputs,'Какой исходный файл использовать? Напишите его имя или относительный путь.', 'source_ref', command)
             try:
                 source = await _file_call(self.documents.filesystem.find_text_file,workspace_id,
-                    'Прочитай файл '+reference, inputs.get('model'), inputs.get('_workspace_current_directory',''))
+                    'Прочитай файл '+reference, inputs.get('model'), inputs.get('_workspace_current_directory',''),
+                    allow_approximate=False)
             except AssistantError as exc:
                 if exc.status_code==409:
                     return self._clarify(question,inputs,str(exc),'source_ref',command)
@@ -257,7 +303,7 @@ class LocalToolsSkill:
             if not Path(path).suffix:
                 path += '.'+(output_format or 'md')
             directory = inputs.get('_workspace_current_directory','')
-            explicit_path = path in question
+            explicit_path = path in question or command.get('_explicit_filename')
             explicit_directory = await asyncio.to_thread(self.documents.filesystem.find_directory,
                 workspace_id,question)
             if explicit_directory:
@@ -268,7 +314,7 @@ class LocalToolsSkill:
                 path = directory.rstrip('/')+'/'+path
             # Generated names may choose a free suffix; explicitly requested
             # paths retain the existing no-overwrite conflict instead.
-            explicit = path in question or Path(path).name in question
+            explicit = explicit_path or Path(path).name in question
             if not explicit:
                 root = self.documents._root(workspace_id)
                 original = path

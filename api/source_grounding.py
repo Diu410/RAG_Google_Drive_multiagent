@@ -12,6 +12,10 @@ _LIBRARY_REQUEST = re.compile(
     r'(?:загруженн|импортирован)\w*\s+документ\w*|document\s+library|imported\s+(?:library|documents)|'
     r'document\s+(?:rag|graphrag))\b', re.IGNORECASE,
 )
+_LIBRARY_CONTENT_REQUEST = re.compile(
+    r'^\s*(?:а\s+)?(?:что\s+(?:сказано|написано|указано)\s+в|(?:найди|поищи)\s+в)\s+библиотеке\b',
+    re.IGNORECASE,
+)
 _NEGATED_LIBRARY = re.compile(
     r'\b(?:не|not|without|без)\s+(?:\w+\s+){0,3}$', re.IGNORECASE,
 )
@@ -32,8 +36,27 @@ _OVERRIDE = re.compile(
 
 def requests_document_library(question: str) -> bool:
     text = command_text(question)
-    return any(not _NEGATED_LIBRARY.search(text[max(0, match.start() - 60):match.start()])
+    return bool(_LIBRARY_CONTENT_REQUEST.search(text)) or any(
+               not _NEGATED_LIBRARY.search(text[max(0, match.start() - 60):match.start()])
                for match in _LIBRARY_REQUEST.finditer(text))
+
+
+def requests_workspace_evidence(question: str) -> bool:
+    """Identify where the answer must come from, independently of its topic."""
+    text = command_text(question)
+    return any(not _NEGATED_LIBRARY.search(text[max(0, match.start() - 60):match.start()])
+               for match in re.finditer(
+                   r'\b(?:по|из|согласно)\s+(?:(?:эт|данн|выбранн|текущ|рабоч|наш|мо|местн)\w*\s+)?'
+                   r'(?:файлам|файлу|файлов|файла|документам|документу|документов|документа|'
+                   r'источникам|источников|материалам|материалов|тексту|цитатам|папки|директории)\b|'
+                   r'\bв\s+(?:эт|данн|выбранн|текущ|рабоч|наш|мо|местн)\w*\s+'
+                   r'(?:файл\w*|документ\w*|источник\w*|материал\w*|текст\w*|папк\w*|директори\w*)\b|'
+                   r'\bв\s+(?:папке|директории|workspace|воркспейсе)\b|'
+                   r'\b(?:написан\w*|указан\w*|сказан\w*|найди|поищи|проверь)\s+в\s+'
+                   r'(?:файл\w*|документ\w*|источник\w*|материал\w*|текст\w*)\b|'
+                   r'\b(?:according to|from|in)\s+(?:the\s+|these\s+|our\s+|my\s+)?'
+                   r'(?:files?|documents?|sources?|workspace|folder)\b',
+                   text, re.I))
 
 
 def factual_query(question: str) -> str:

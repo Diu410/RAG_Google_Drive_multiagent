@@ -20,6 +20,12 @@ class TaskPolicy:
 
 def classify_task(question, model='BALANCED', workspace=False):
     import settings
+    from local_environment import parse_command
+    command = parse_command(question, workspace=workspace)
+    if command and command[0] != 'run':
+        return TaskPolicy('SHORT', settings.SHORT_TASK_SECONDS, 'Прямая команда окружения без генерации')
+    if command:
+        return TaskPolicy('STANDARD', get_profile(model).request_seconds, 'Запуск выбранной проверки проекта')
     question=repeated_user_request(question)
     text=command_text(question)
     profile=get_profile(model)
@@ -27,6 +33,13 @@ def classify_task(question, model='BALANCED', workspace=False):
     if session_announcement_reply(question):
         return TaskPolicy('SHORT',settings.SHORT_TASK_SECONDS,'Обозначение диалога без поиска и генерации')
     if workspace:
+        from workspace_intent import directory_inventory_target
+        if directory_inventory_target(question) is not None:
+            return TaskPolicy('SHORT', settings.SHORT_TASK_SECONDS, 'Краткий список содержимого папки')
+        from local_tools_skill import parse_local_command
+        literal = parse_local_command(question)
+        if literal and literal['operation'] == 'create_document':
+            return TaskPolicy('SHORT', settings.SHORT_TASK_SECONDS, 'Сохранение готового текста без генерации')
         from execution_reports import summary_feedback
         feedback = summary_feedback(question)
         if feedback == 'describe':
@@ -53,8 +66,11 @@ def classify_task(question, model='BALANCED', workspace=False):
         if re.search(r'\b(?:подробн\w*|проанализируй|исследуй)\b',text) and re.search(
                 r'\b(?:вс[её]\w*|целиком|полностью|кажд\w*)\b',text):
             return TaskPolicy('LONG',settings.LONG_TASK_SECONDS,'Развёрнутая обработка нескольких источников')
-        from workspace_intent import display_file_target, asks_last_opened_file
-        if requests_file_open(question) or display_file_target(question) or asks_last_opened_file(question):
+        from workspace_intent import display_file_target, asks_last_opened_file, is_contents_question
+        # "What is in ...?" supplies a tentative file/topic target. Only the
+        # executor can establish whether it is a literal read or sourced QA.
+        direct_read = display_file_target(question) and not is_contents_question(question)
+        if requests_file_open(question) or direct_read or asks_last_opened_file(question):
             return TaskPolicy('SHORT',settings.SHORT_TASK_SECONDS,'Прямая файловая операция')
     if re.fullmatch(r'\s*(?:привет|здравствуй(?:те)?|спасибо|hello|hi|thanks)[!.? ]*',text,re.I):
         return TaskPolicy('SHORT',settings.SHORT_TASK_SECONDS,'Короткая реплика')
@@ -65,6 +81,27 @@ def apply_policy(scope, policy):
     if scope is None:return
     scope.deadline=scope.started_at+policy.seconds
     scope.task_kind=policy.kind
+
+
+async def ensure_answer_policy(execution, model):
+    """Promote a resolved generative answer once, from the original task start.
+
+    Never revive an expired task, downgrade LONG, or renew time on progress.
+    """
+    from llm_contract import current_scope, check_execution
+    check_execution()
+    scope = current_scope.get()
+    if scope is None or scope.task_kind != 'SHORT':
+        return
+    seconds = get_profile(model).request_seconds
+    if scope.deadline is not None and scope.started_at + seconds <= scope.deadline:
+        return
+    policy = TaskPolicy('STANDARD', seconds, 'Фактическая операция: генерация ответа и сверка источников')
+    configure = getattr(execution, 'configure_policy', None)
+    if callable(configure):
+        await configure(policy)
+    else:
+        apply_policy(scope, policy)  # Compatible standalone skill callers.
 
 
 def refine_long_task(scope, model, units, seconds_per_unit=18):

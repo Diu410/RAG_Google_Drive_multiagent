@@ -5,20 +5,23 @@ import re
 import time
 from pathlib import PurePosixPath
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 from assistant_models import AssistantError, AssistantEvent, EventType, TaskStatus, ToolResult
 from assistant_skills import AgentExecutor, SkillRegistry
 from agent_planner import AgentPlan, AgentPlanStep, is_single_information_request
 from model_runtime import get_llm_provider
-from llm_contract import (ProviderError, GenerationCancelled, GenerationDeadlineExceeded, GenerationScope, current_scope, current_action)
+from llm_contract import (ProviderError, GenerationCancelled, GenerationDeadlineExceeded, GenerationScope,
+                          current_scope, current_action, current_stage, current_progress, check_execution)
 from pydantic_models import QueryResponse
 from query_router import QueryStrategy, route_by_rules
-from command_intent import requests_file_open, requests_unsupported_file_change, negates_comparison
-from source_grounding import requests_document_library
-from workspace_intent import (display_file_target, open_file_target, permits_workspace_operation,
+from command_intent import (requests_file_open, requests_project_development,
+                            requests_unsupported_file_change, negates_comparison)
+from source_grounding import requests_document_library, requests_workspace_evidence
+from workspace_intent import (display_file_target, is_contents_question, open_file_target, permits_workspace_operation,
                               references_active_file, references_created_file, asks_last_opened_file,
                               requests_active_file_read)
-from workspace_router import WorkspaceRoute, WorkspaceRouteDecision
+from workspace_router import WorkspaceRoute
 from workspace_source_scope import WorkspaceSourceScope
 
 logger = logging.getLogger(__name__)
@@ -36,6 +39,7 @@ class ExecutionContext:
         self.event_sink = event_sink
         self.events = []
         self.progress_sink=progress_sink
+        self.answer_checkpoint = None
 
     def progress(self, message):
         if self.progress_sink:self.progress_sink(message)
@@ -60,16 +64,32 @@ class ExecutionContext:
         scope = current_scope.get()
         if scope and scope.cancelled.is_set():
             raise GenerationCancelled()
+        if action_type != 'SAVE_HISTORY':
+            check_execution()
+        message = {
+            'GENERATE_RESPONSE': 'Готовлю ответ по выбранному контексту.',
+            'EDIT_RESPONSE': 'Редактирую ответ.',
+            'VERIFY_RESPONSE': 'Сверяю ответ с источниками.',
+            'SEARCH_WORKSPACE': 'Подбираю источники в рабочей папке.',
+        }.get(action_type)
+        if message:
+            self.progress(message)
         action = await asyncio.to_thread(self.repository.create_action, self.task.id, action_type, inputs)
         await asyncio.to_thread(self.repository.transition, action, TaskStatus.RUNNING)
         self.emit(EventType.ACTION_STARTED, action.id)
         token = current_action.set(action.id)
+        stage_token = current_stage.set(action_type)
         try:
             yield action
             committed_write = (action.action_type in {'APPLY_DOCUMENT_CHANGE', 'REPOSITORY_EDIT',
-                'REPOSITORY_REWRITE', 'REPOSITORY_WRITE'} and action.output.get('applied') is True)
+                'REPOSITORY_REWRITE', 'REPOSITORY_WRITE', 'LOCAL_APPLY_MOVE', 'LOCAL_UNDO_MOVE'}
+                and action.output.get('applied') is True)
+            launched = (action.action_type in {'LOCAL_BROWSER', 'LOCAL_WEB', 'LOCAL_FOLDER', 'LOCAL_APP', 'LOCAL_TERMINAL',
+                        'LOCAL_INSTALLED_APP', 'LOCAL_APP_FOLDER', 'LOCAL_FOCUS', 'LOCAL_CLOSE_WINDOW',
+                        'LOCAL_BACKGROUND_BUILD', 'LOCAL_WATCH_PDF', 'LOCAL_DEFAULT_BROWSER'}
+                        and action.output.get('launched') is True)
             if (scope and scope.cancelled.is_set() and self.task.status != TaskStatus.COMPLETED
-                    and not committed_write):
+                    and not (committed_write or launched)):
                 raise GenerationCancelled()
         except BaseException as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
@@ -84,13 +104,15 @@ class ExecutionContext:
                         'data': action.output, 'error': None})
             self.emit(EventType.ACTION_COMPLETED, action.id)
         finally:
+            current_stage.reset(stage_token)
             current_action.reset(token)
 
 
 class AssistantCore:
     def __init__(self, repository, knowledge_skill, save_history, event_sink=None, workspace_skill=None,
                  history_loader=None, conversation_resolver=None, agent_planner=None, response_saver=None,
-                 local_tools_skill=None, repository_agent_skill=None, conversation_memory=None):
+                 local_tools_skill=None, repository_agent_skill=None, conversation_memory=None,
+                 local_environment=None):
         self.repository = repository
         self.active_tasks = {}
         self.deployment_lock = asyncio.Lock()
@@ -99,6 +121,7 @@ class AssistantCore:
         if workspace_skill:
             self.skills.register(workspace_skill)
         self.workspace_skill = workspace_skill
+        self.local_environment = local_environment
         self.local_tools_skill = local_tools_skill
         if local_tools_skill:
             self.skills.register(local_tools_skill)
@@ -194,21 +217,93 @@ class AssistantCore:
             execution.emit(EventType.TASK_STARTED)
             from model_profiles import get_profile
             scope = GenerationScope(task.id, deadline=time.perf_counter() + get_profile(request.model).request_seconds)
+            from settings import MAX_MODEL_CALLS_PER_TASK
+            scope.max_model_calls = MAX_MODEL_CALLS_PER_TASK
             from task_policy import classify_task,apply_policy
             policy=classify_task(request.question,request.model,bool(request.workspace_id))
             apply_policy(scope,policy)
             await asyncio.to_thread(self.repository.update_task_metadata,task,execution_policy=policy.as_dict())
             token = current_scope.set(scope)
+            progress_token = current_progress.set(execution.progress)
             from workspace import workspace_scan_cache
             scan_token = workspace_scan_cache.set({})
             from answer_contract import current_contract, make_contract
             contract_token = current_contract.set(make_contract(request.question, request.workspace_id,
                 request.source_scope.model_dump(mode='json') if request.source_scope else None))
+            from cpu_router import begin_trace, end_trace
+            cpu_trace_token = begin_trace()
             self.active_tasks[task.id] = scope
         try:
             if on_task_started is not None:
                 on_task_started(task)
             if policy.kind=='LONG':execution.progress('Длительная задача: выполняю по шагам, сохраняю результаты и проверки.')
+            from workspace_intent import directory_inventory_target
+            inventory_target = (directory_inventory_target(request.question)
+                                if self.workspace_skill and request.workspace_id and not request.graph_selection else None)
+            from local_tool_intent import directory_summary_chat_request
+            requested_summary = bool(request.workspace_id and directory_summary_chat_request(request.question))
+            from conversation_control import assistant_identity_reply
+            short_reply = assistant_identity_reply(request.question) if not request.graph_selection else None
+            if (not short_reply and self.repository_agent_skill is None and not request.graph_selection
+                    and requests_project_development(request.question)):
+                short_reply = ('Помогу с файлами, документами и управлением компьютером. '
+                               'Для работы над программой могу открыть редактор или терминал.')
+            if short_reply:
+                await asyncio.to_thread(self.repository.clear_pending_plan, session.id)
+                current_contract.set(replace(current_contract.get(), source='CONVERSATION'))
+                await asyncio.to_thread(self.repository.update_task_metadata, task,
+                                        answer_contract=current_contract.get().as_dict())
+                return await self._complete(request, session, task, execution, {
+                    'final': short_reply,
+                    'strategy': 'GENERAL_CHAT',
+                }, started)
+            if (self.local_environment and not request.graph_selection
+                    and inventory_target is None and not requested_summary):
+                from local_environment import parse_command
+                from local_environment_intent import site_address, system_advice_followup
+                command = parse_command(task.user_input, workspace=bool(request.workspace_id))
+                observation = None
+                if not command and (address := site_address(task.user_input.strip())):
+                    previous = await asyncio.to_thread(self.repository.pending_plan, session.id)
+                    selected_scope = request.source_scope.model_dump(mode='json') if request.source_scope else None
+                    if (previous and previous.get('kind') == 'local_open_target'
+                            and previous.get('workspace_id') == request.workspace_id
+                            and previous.get('source_scope') == selected_scope):
+                        command = 'browser', address
+                if not command and system_advice_followup(task.user_input):
+                    observation = await asyncio.to_thread(self.repository.last_system_observation,
+                                                          session.id, request.workspace_id, task.id)
+                    if observation:
+                        command = 'system_advice', ''
+                if not command or command[0] == 'clarify_open':
+                    inferred = await self.local_environment.choose_tool(task.user_input, bool(request.workspace_id),
+                                                                        request.model.value, execution)
+                    command = inferred or command
+                if command:
+                    current_contract.set(replace(current_contract.get(), source='EXECUTION'))
+                    await asyncio.to_thread(self.repository.update_task_metadata, task,
+                                            answer_contract=current_contract.get().as_dict())
+                    await asyncio.to_thread(self.repository.clear_pending_plan, session.id)
+                    inputs = {'workspace_id': request.workspace_id, 'session_id': session.id, 'observation': observation}
+                    use_directory = (command[0] in {'app_folder', 'prepare_move', 'prepare_rename'}
+                                     or command[0] in {'folder', 'terminal', 'duplicates', 'watch_pdf', 'pdf_status'} and not command[1])
+                    if use_directory and request.workspace_id and self.workspace_skill:
+                        directory = request.workspace_directory
+                        if directory is None:
+                            directory = await asyncio.to_thread(self.workspace_skill.repository.session_directory,
+                                                                session.id, request.workspace_id)
+                        inputs['_workspace_current_directory'] = directory or ''
+                    if (command[0] in {'stat', 'watch', 'symbols', 'html'} and not command[1]
+                            and request.workspace_id and self.workspace_skill and not task.user_input.lstrip().startswith('/')):
+                        active = await asyncio.to_thread(self.workspace_skill.repository.session_file,
+                                                         session.id, request.workspace_id)
+                        command = command[0], active or ''
+                    data = await self.local_environment.execute(command, inputs, execution)
+                    if interaction := data.get('pending_interaction'):
+                        source_scope = request.source_scope.model_dump(mode='json') if request.source_scope else None
+                        await asyncio.to_thread(self.repository.save_pending_plan, session.id,
+                                                {**interaction, 'source_scope': source_scope})
+                    return await self._complete(request, session, task, execution, data, started)
             inputs = request.model_dump()
             # Pending state is JSON-persisted. Keep the immutable selection's
             # tuple/list representation identical across confirmation turns.
@@ -243,14 +338,18 @@ class AssistantCore:
             resume_file_question = None
             confirmed_steps = set()
             pending = await asyncio.to_thread(self.repository.pending_plan, session.id)
+            if inventory_target is not None:
+                precomputed_result = await self.workspace_skill.directory_inventory(inputs, execution, inventory_target)
+                if pending:
+                    await asyncio.to_thread(self.repository.clear_pending_plan, session.id)
+                    pending = None
             from execution_reports import summary_feedback, summary_status, status_result
             feedback = summary_feedback(request.question) if request.workspace_id and not request.graph_selection else None
-            if feedback:
+            if feedback and precomputed_result is None:
                 # A new read-only request must not become approval or a missing
                 # filename for an unrelated previous write.
                 await asyncio.to_thread(self.repository.clear_pending_plan, session.id)
                 pending = None
-                from dataclasses import replace
                 current_contract.set(replace(current_contract.get(), source='EXECUTION'))
                 await asyncio.to_thread(self.repository.update_task_metadata,task,
                                        answer_contract=current_contract.get().as_dict())
@@ -322,6 +421,12 @@ class AssistantCore:
                     # a different set of sources in the same workspace.
                     await asyncio.to_thread(self.repository.clear_pending_plan, session.id)
                     pending = None
+            if pending and pending.get('kind') == 'local_open_target':
+                await asyncio.to_thread(self.repository.clear_pending_plan, session.id)
+                pending = None
+                if re.fullmatch(r'(?:нет|отмена|отмени|не надо)[.! ]*', request.question.strip(), re.I):
+                    precomputed_result = ToolResult(success=True, tool='local_environment', summary='Open cancelled',
+                                                    data={'final': 'Открытие отменено.', 'strategy': 'LOCAL_ENVIRONMENT'})
             if pending and pending.get('kind') == 'local_tool_input':
                 from local_tool_intent import permitted_local_operations, local_tool_followup
                 from action_feedback import action_feedback
@@ -342,6 +447,9 @@ class AssistantCore:
                         slot = pending.get('expected_input')
                         if slot in {'source_ref','path','content_request'}:
                             command[slot] = request.question.strip().strip('«»"`')
+                        if slot == 'literal_text':
+                            from local_tools_skill import quoted_literal
+                            command['text'] = quoted_literal(request.question)
                         inputs['_local_command'] = command
                     if pending.get('previous_answer'):
                         inputs['_previous_answer'] = pending['previous_answer']
@@ -534,14 +642,37 @@ class AssistantCore:
                 and self.workspace_skill.has_direct_command(request.question))
             active_file_context = bool(inputs.get('_workspace_active_file') and references_active_file(request.question))
             named_workspace_query = ''
+            contents_command = ''
+            initial_route = route_by_rules(request.question)
             if (precomputed_result is None and self.workspace_skill and request.workspace_id
-                    and not direct_workspace_command and not request.graph_selection):
+                    and not direct_workspace_command and not request.graph_selection
+                    and current_contract.get().source not in {'LIBRARY', 'CONVERSATION', 'HISTORY'}):
                 await asyncio.to_thread(self.workspace_skill.filesystem.sync_index, request.workspace_id)
                 named_workspace_query = await asyncio.to_thread(
                     self.workspace_skill.named_file_query, request.question, request.workspace_id)
-            initial_route = route_by_rules(request.question)
+                if is_contents_question(request.question):
+                    target = display_file_target(request.question, allow_unmarked=True)
+                    if named_workspace_query:
+                        contents_command = named_workspace_query
+                    elif target:
+                        directory = await asyncio.to_thread(
+                            self.workspace_skill.filesystem.find_directory, request.workspace_id, target, False)
+                        if directory and target.casefold() in {directory.casefold(), PurePosixPath(directory).name.casefold()}:
+                            precomputed_result = await self.workspace_skill.directory_inventory(inputs, execution, directory)
+                            if precomputed_result.data.get('plan_status') is None:
+                                precomputed_result.data['current_directory'] = directory
+                        elif await asyncio.to_thread(self.workspace_skill.numbered_file_family, target, request.workspace_id):
+                            contents_command = f'Прочитай файл {target}'
+                    if contents_command:
+                        direct_workspace_command = True
+            explicit_workspace = requests_workspace_evidence(request.question)
+            contract = current_contract.get()
+            if (precomputed_result is None and not request.workspace_id
+                    and contract.source == 'AUTO'):
+                current_contract.set(replace(contract, source='LIBRARY' if explicit_workspace else 'CONVERSATION'))
             if (precomputed_result is None and resume_plan is None and resume_file_question is None
                     and not direct_workspace_command and not named_workspace_query and not active_file_context
+                    and current_contract.get().source != 'CONVERSATION'
                     and history and self.conversation_resolver
                     and not (initial_route and initial_route.strategy == QueryStrategy.GENERAL_CHAT)):
                 try:
@@ -564,27 +695,49 @@ class AssistantCore:
             # A failed resolver may not erase the named topic of this same
             # workspace/selection. Store names only, never old factual prose.
             contract = current_contract.get()
-            if (precomputed_result is None and not contract.topic and contract.source not in {'CONVERSATION','HISTORY','LIBRARY','EXECUTION'}
+            grounded_followup = False
+            pronouns = r'\b(?:он|она|оно|его|е[её]|ему|ней|н[её]м)\b'
+            if (precomputed_result is None and contract.source not in {'CONVERSATION','HISTORY','LIBRARY','EXECUTION'}
                     and request.workspace_id and not direct_workspace_command and not named_workspace_query
-                    and re.search(r'\b(?:он|она|оно|его|е[её]|ему|ней|н[её]м)\b',request.question,re.I)):
-                topic = await asyncio.to_thread(self.repository.last_answer_topic,session.id,
-                                               request.workspace_id,inputs.get('source_scope'))
-                if topic:
-                    standalone = re.sub(r'\b(?:он|она|оно|его|е[её]|ему|ней|н[её]м)\b',topic,request.question,flags=re.I)
-                    contract = contract.resolved(standalone,topic)
-                    current_contract.set(contract)
+                    and (inputs.get('_depends_on_history') or
+                         not contract.topic and re.search(pronouns, request.question, re.I))):
+                prior_contract = await asyncio.to_thread(self.repository.last_workspace_contract, session.id,
+                                                         request.workspace_id, inputs.get('source_scope'))
+                topic = prior_contract.get('topic', '')
+                grounded_followup = bool(prior_contract and inputs.get('_depends_on_history') or topic)
+                if topic and not inputs.get('_depends_on_history'):
+                    standalone = re.sub(pronouns, topic, request.question, flags=re.I)
+                    current_contract.set(contract.resolved(standalone, topic))
                     inputs['_retrieval_question'] = standalone
                     inputs['_depends_on_history'] = True
-                    await asyncio.to_thread(self.repository.update_task_metadata,task,answer_contract=contract.as_dict())
             planning_text = inputs.get('_retrieval_question', request.question)
             if not request.graph_selection and self.workspace_skill and request.workspace_id and requests_unsupported_file_change(request.question):
                 precomputed_result = self.workspace_skill.clarification_result(request.workspace_id, unsupported=True)
             obvious_route = route_by_rules(planning_text)
+            workspace_answer = bool(self.workspace_skill and request.workspace_id and agent_plan is None
+                                    and resume_file_question is None and precomputed_result is None
+                                    and current_contract.get().source not in {'LIBRARY', 'HISTORY', 'CONVERSATION'})
+            workspace_match = workspace_answer and (
+                contents_command or named_workspace_query or self.workspace_skill.matches(request.question, planning_text))
+            route = None
+            if workspace_answer and not (workspace_match or explicit_workspace or grounded_followup):
+                try:
+                    async with execution.action('ROUTE_TOOL', {'question': planning_text}) as action:
+                        route = await asyncio.to_thread(self.workspace_skill.route_ambiguous,
+                                                        planning_text, request.model.value)
+                        action.output = route.model_dump(mode='json')
+                except Exception:
+                    logger.warning('Workspace tool routing unavailable; using lexical fallback')
+                if route and route.route == WorkspaceRoute.DOCUMENT_LIBRARY:
+                    route = None
+                if route and route.route in {WorkspaceRoute.GENERAL_CHAT, WorkspaceRoute.KNOWLEDGE}:
+                    current_contract.set(replace(current_contract.get(), source='CONVERSATION'))
             if (agent_plan is None and precomputed_result is None and self.agent_planner
                     and resume_file_question is None and not pending
                     and not (is_single_information_request(request.question)
                               and is_single_information_request(planning_text))
                     and current_contract.get().source != 'WORKSPACE'
+                    and current_contract.get().source != 'CONVERSATION'
                     and not (self.workspace_skill and request.workspace_id
                              and (direct_workspace_command or named_workspace_query or active_file_context
                                   or self.workspace_skill.plan(request.question, planning_text)))
@@ -629,19 +782,19 @@ class AssistantCore:
                             agent_plan = candidate
                 except Exception:
                     logger.warning('Agent planning unavailable; using existing routing')
-            if (self.workspace_skill and request.workspace_id and agent_plan is None
-                    and resume_file_question is None
-                    and precomputed_result is None):
-                routing_question = inputs.get('_retrieval_question', request.question)
+            if workspace_answer and agent_plan is None and current_contract.get().source != 'CONVERSATION':
+                routing_question = planning_text
                 workspace_plan = self.workspace_skill.plan(request.question, routing_question)
-                if named_workspace_query or self.workspace_skill.matches(request.question, routing_question):
+                if workspace_match:
                     skill = self.workspace_skill
-                    inputs['_workspace_command_question'] = routing_question
+                    inputs['_workspace_command_question'] = contents_command or routing_question
                     if workspace_plan:
                         inputs['_workspace_plan'] = workspace_plan.model_dump(mode='json')
-                    if (not display_file_target(request.question) and not requests_file_open(request.question)
+                    if (not contents_command and not display_file_target(request.question) and not requests_file_open(request.question)
                             and not requests_active_file_read(request.question)
                             and (named_workspace_query or self.workspace_skill.requires_context(routing_question))):
+                        from task_policy import ensure_answer_policy
+                        await ensure_answer_policy(execution, request.model.value)
                         budget = await asyncio.to_thread(
                             self.workspace_skill.response_budget, routing_question, request.model.value,
                         )
@@ -664,30 +817,6 @@ class AssistantCore:
                         inputs["_workspace_matches"] = matches
                         inputs["_workspace_context_requested"] = True
                 else:
-                    route = None
-                    try:
-                        async with execution.action('ROUTE_TOOL', {'question': routing_question}) as action:
-                            if obvious_route and obvious_route.strategy == QueryStrategy.GENERAL_CHAT:
-                                route = WorkspaceRouteDecision(route=WorkspaceRoute.GENERAL_CHAT,
-                                    confidence=1, reason='Разговорная реплика без файловых действий')
-                            elif current_contract.get().source == 'WORKSPACE' or (is_single_information_request(request.question)
-                                    and is_single_information_request(routing_question)
-                                    and not requests_document_library(request.question)
-                                    and not (obvious_route and obvious_route.strategy == QueryStrategy.GENERAL_CHAT)):
-                                route = WorkspaceRouteDecision(route=WorkspaceRoute.WORKSPACE_CONTENT,
-                                    confidence=1, reason='Информационный вопрос использует активную папку')
-                            else:
-                                route = await asyncio.to_thread(
-                                    self.workspace_skill.route_ambiguous,
-                                    routing_question,
-                                    request.model.value,
-                                )
-                            action.output = route.model_dump(mode='json')
-                    except Exception:
-                        logger.warning('Workspace tool routing unavailable; using lexical fallback')
-                    if (route and route.route.value == 'DOCUMENT_LIBRARY'
-                            and not requests_document_library(request.question)):
-                        route = None
                     if route and (not permits_workspace_operation(route.operation, request.question)
                                   or (route.route.value == 'WORKSPACE_METADATA'
                                       and not permits_workspace_operation('list_file_dates', request.question))):
@@ -700,20 +829,10 @@ class AssistantCore:
                         inputs['_workspace_plan'] = self.workspace_skill.metadata_plan(routing_question).model_dump(mode='json')
                         inputs['_workspace_command_question'] = routing_question
                         skill = self.workspace_skill
-                    elif not route or route.route.value != 'DOCUMENT_LIBRARY':
-                        # A workspace is the default factual source. A mistaken
-                        # KNOWLEDGE classification must not skip its document search.
-                        conversational = bool(obvious_route and obvious_route.strategy == QueryStrategy.GENERAL_CHAT)
-                        if not conversational and (not route or route.route.value in {'KNOWLEDGE', 'GENERAL_CHAT'}):
-                            try:
-                                decision = await asyncio.to_thread(
-                                    self.skills.get('knowledge').services.route,
-                                    routing_question, request.model.value,
-                                )
-                                conversational = decision.strategy == QueryStrategy.GENERAL_CHAT
-                            except Exception:
-                                logger.warning('Conversation routing unavailable; searching active workspace')
-                        if not conversational:
+                    else:
+                        if explicit_workspace or grounded_followup or route or current_contract.get().source == 'WORKSPACE':
+                            from task_policy import ensure_answer_policy
+                            await ensure_answer_policy(execution, request.model.value)
                             budget = await asyncio.to_thread(
                                 self.workspace_skill.response_budget, routing_question, request.model.value,
                             )
@@ -734,6 +853,15 @@ class AssistantCore:
                             inputs['_workspace_matches'] = matches
                             inputs['_workspace_context_requested'] = True
                             skill = self.workspace_skill
+                        else:
+                            current_contract.set(replace(current_contract.get(), source='CONVERSATION'))
+            if precomputed_result is None:
+                contract = current_contract.get()
+                if skill is self.workspace_skill and contract.source in {'AUTO', 'CONVERSATION'}:
+                    contract = replace(contract, source='WORKSPACE')
+                    current_contract.set(contract)
+                if task.metadata.get('answer_contract') != contract.as_dict():
+                    await asyncio.to_thread(self.repository.update_task_metadata, task, answer_contract=contract.as_dict())
             if precomputed_result is not None:
                 result = precomputed_result
             elif resume_file_question is not None:
@@ -778,6 +906,20 @@ class AssistantCore:
             if not result.success:
                 raise AssistantError(result.error or 'Knowledge query failed')
             data = result.data
+            if (self.local_environment and data.get('file_reference_missing') and not resume_file_question
+                    and not request.graph_selection
+                    and (request.source_scope is None or request.source_scope.kind == 'workspace')):
+                from local_environment import parse_command
+                fallback = await self.local_environment.choose_tool(task.user_input, True, request.model.value,
+                                                                    execution, after_file_miss=True)
+                if not fallback:
+                    legacy = parse_command(task.user_input, workspace=False)
+                    fallback = legacy if legacy and legacy[0] in {'web', 'clarify_open'} else None
+                if fallback:
+                    current_contract.set(replace(current_contract.get(), source='EXECUTION'))
+                    await asyncio.to_thread(self.repository.update_task_metadata, task,
+                                            answer_contract=current_contract.get().as_dict())
+                    data = await self.local_environment.execute(fallback, inputs, execution)
             if data.get('resume_state'):
                 state = dict(data['resume_state'])
                 state['pending_step'] = data.get('pending_step')
@@ -792,6 +934,8 @@ class AssistantCore:
                 await asyncio.to_thread(self.workspace_skill.repository.bind_session,
                     session.id, request.workspace_id, data.get('current_directory'), data.get('active_file')
                 )
+            if execution.answer_checkpoint is not None:
+                check_execution()
             return await self._complete(request,session,task,execution,data,started)
         except BaseException as exc:
             from conversation_memory import MemoryBudgetExceeded
@@ -802,9 +946,14 @@ class AssistantCore:
                 text=('Достигнут лимит времени задачи. Выполненные действия сохранены в журнале; '
                     'незавершённая работа не считается выполненной.' if isinstance(exc,GenerationDeadlineExceeded) else
                     'Не удалось безопасно вместить контекст диалога: '+str(exc)+' Полная история сохранена.')
-                if any(paths):text+='\n\nУже сохранены файлы: '+', '.join('`'+p+'`' for p in paths if p)+'.'
-                return await self._complete(request,session,task,execution,{'final':text,
-                    'plan_status':'INCOMPLETE','strategy':'TASK_INCOMPLETE'},started)
+                from answer_publication import timed_out_answer
+                recovered = timed_out_answer(execution) if isinstance(exc, GenerationDeadlineExceeded) else None
+                data = recovered or {'final':text, 'plan_status':'INCOMPLETE','strategy':'TASK_INCOMPLETE'}
+                if any(paths):
+                    data['final']+='\n\nУже сохранены файлы: '+', '.join('`'+p+'`' for p in paths if p)+'.'
+                    if data.get('verification'):
+                        data['verification'] = data['verification'].model_copy(update={'checked_answer': data['final']})
+                return await self._complete(request,session,task,execution,data,started)
             cancelled = isinstance(exc, asyncio.CancelledError)
             if task.status != TaskStatus.COMPLETED:
                 await asyncio.to_thread(self.repository.transition, task, TaskStatus.CANCELLED if cancelled else TaskStatus.FAILED,
@@ -827,8 +976,10 @@ class AssistantCore:
         finally:
             self.active_tasks.pop(task.id, None)
             current_scope.reset(token)
+            current_progress.reset(progress_token)
             workspace_scan_cache.reset(scan_token)
             current_contract.reset(contract_token)
+            end_trace(cpu_trace_token)
 
     async def _complete(self,request,session,task,execution,data,started):
         from answer_contract import current_contract
@@ -837,9 +988,18 @@ class AssistantCore:
         contract = current_contract.get()
         if data.get('verification') and contract:
             data['final'], data['verification'] = publish_reviewed_answer(data['final'],data['verification'])
-        if contract and contract.allow_interpretation and data.get('results'):
+        if (contract and contract.allow_interpretation and data.get('results')
+                and data.get('plan_status') != 'INCOMPLETE'):
             from answer_interpretation import append_interpretation
             data = await append_interpretation(data, contract, request.model.value, execution)
+        scope = current_scope.get()
+        from cpu_router import trace_info
+        routing_info = trace_info()
+        if routing_info:
+            await asyncio.to_thread(self.repository.update_task_metadata, task, cpu_routing=routing_info)
+        if scope:
+            await asyncio.to_thread(self.repository.update_task_metadata, task,
+                                    inference_usage=scope.usage.as_dict())
         # Validate before touching conversation history. This also commits a
         # recoverable timeout as an explicit incomplete result, not an HTTP crash.
         response=QueryResponse(answer=data['final'],session_id=session.id,model=request.model,

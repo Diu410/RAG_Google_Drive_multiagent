@@ -3,7 +3,7 @@ import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from threading import Event
+from threading import Event, Lock
 import time
 from typing import Iterator, Protocol
 
@@ -25,12 +25,34 @@ class GenerationCancelled(asyncio.CancelledError):
 
 
 @dataclass
+class GenerationUsage:
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    queue_wait_ms: float = 0
+    lock: object = field(default_factory=Lock, repr=False)
+
+    def as_dict(self):
+        with self.lock:
+            return {key: getattr(self, key) for key in
+                    ('calls', 'prompt_tokens', 'completion_tokens', 'queue_wait_ms')}
+
+
+@dataclass
 class GenerationScope:
     task_id: str
     cancelled: Event = field(default_factory=Event)
     deadline: float | None = None
     started_at: float = field(default_factory=time.perf_counter)
     task_kind: str = 'STANDARD'
+    max_model_calls: int = 128
+    usage: GenerationUsage = field(default_factory=GenerationUsage)
+
+    def reserve_call(self):
+        with self.usage.lock:
+            if self.usage.calls >= self.max_model_calls:
+                raise GenerationDeadlineExceeded('Исчерпан бюджет обращений к модели для этой задачи.')
+            self.usage.calls += 1
 
     def remaining_seconds(self):
         return None if self.deadline is None else max(0, self.deadline - time.perf_counter())
@@ -42,9 +64,20 @@ class GenerationScope:
 
 current_scope = ContextVar('generation_scope', default=None)
 current_action = ContextVar('generation_action', default=None)
+current_stage = ContextVar('generation_stage', default=None)
+current_progress = ContextVar('generation_progress', default=None)
 # Per-request observer used by the live transport. Structured service calls
 # (routing/planning/verification) deliberately never publish their JSON.
 current_token_sink = ContextVar('generation_token_sink', default=None)
+
+
+def check_execution():
+    """Cooperative boundary shared by model, retrieval and extraction work."""
+    scope = current_scope.get()
+    if scope:
+        if scope.cancelled.is_set():
+            raise GenerationCancelled()
+        scope.check_deadline()
 
 
 @contextmanager
@@ -59,6 +92,7 @@ def generation_scope(task_id):
 
 @dataclass
 class GenerationMetrics:
+    queue_wait_ms: float = 0
     preparation_ms: float = 0
     request_total_ms: float = 0
     llm_request_ms: float = 0

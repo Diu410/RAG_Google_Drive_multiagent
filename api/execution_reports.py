@@ -12,6 +12,9 @@ def summary_feedback(question):
     if re.search(r'\b(?:продолжи|доработай|заверши|дополни|повтори)\b',text) and re.search(
             r'\b(?:пересказ|обзор|пропущенн\w*|необработанн\w*|неполн\w*)\b',text):
         return 'continue'
+    if re.search(r'\bпочему\b', text) and re.search(
+            r'\b(?:не\s*полн\w*\s+(?:пересказ|обзор)|(?:пересказ|обзор)\s+(?:оказался\s+)?не\s*полн\w*)\b', text):
+        return 'describe'
     if (re.search(r'\b(?:почему|зачем|что|какие|где|сколько|чем)\b',text)
             and re.search(r'\b(?:пропустил\w*|пропущен\w*|обработал\w*|не\s+обработан\w*|'
                           r'остановил\w*|не\s+завершил\w*|не\s+пересказал\w*|не\s+прошл\w*\s+сверк\w*)\b',text)):
