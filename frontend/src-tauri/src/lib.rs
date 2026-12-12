@@ -71,7 +71,15 @@ fn healthy(url: &str) -> bool {
 }
 
 fn command(app: &tauri::AppHandle, port: u16) -> Result<(Command, std::path::PathBuf), String> {
-    let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    let data_dir = if cfg!(debug_assertions) {
+        std::env::var_os("KONTUR_DATA_DIR").map(std::path::PathBuf::from)
+    } else {
+        None
+    };
+    let data_dir = match data_dir {
+        Some(path) => path,
+        None => app.path().app_local_data_dir().map_err(|e| e.to_string())?,
+    };
     std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
     if cfg!(debug_assertions) {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

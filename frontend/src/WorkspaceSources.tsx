@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import {api} from './api';
 import type {WorkspaceSourceScope} from './assistant';
-import type {SearchResult} from './chatTypes';
+import type {RelatedPassage, SearchResult} from './chatTypes';
 
 export function sourceScopeLabel(scope: WorkspaceSourceScope): string {
   if (scope.kind === 'directory') return `Папка: ${scope.directory} · с вложенными`;
@@ -70,4 +70,16 @@ export function AnswerSources({sources, context}: {sources?: SearchResult[]; con
     {limited && <p>Объём найденного контекста превышал доступное окно модели. При подготовке текста использована часть фрагментов.</p>}
     {excerpts.length ? excerpts.map(source => <SourceExcerpt key={source.chunk_id} source={source} />) : <pre>{context}</pre>}
   </details>;
+}
+
+export function RelatedPassages({passages}: {passages?: RelatedPassage[]}) {
+  if (!passages?.length) return null;
+  return <section className="related-passages" aria-label="Возможные зацепки в источниках">
+    <strong>Возможные зацепки в источниках</strong>
+    <p>Эти цитаты могут помочь с ответом. Вывод по ним пока не подтверждён.</p>
+    {passages.map(passage => <figure key={passage.source_chunk_id + passage.text}>
+      <blockquote>{passage.text}</blockquote>
+      <figcaption>{passage.source}</figcaption>
+    </figure>)}
+  </section>;
 }

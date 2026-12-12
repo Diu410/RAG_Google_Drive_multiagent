@@ -8,6 +8,10 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+_BRANCH_AUDIT = (' Для нумерованной концовки выбери исходное событие именно в её ветке с явной меткой. '
+                 'Общая сцена перед развилкой и другая ветка не доказывают событие данной концовки.')
+_BOUND_AUDIT = (' Для пределов времени начни с дословной строки каждой дистанции. '
+                'Цитата sp должна сохранить дистанцию, знак и время для каждого предела в claim.')
 
 
 class AuditProtocolError(ValueError):
@@ -726,6 +730,13 @@ class EvidenceAuditor:
         predicate_ids = (compact and getattr(self.client,'supports_predicate_ids',False) is True
                          and getattr(self.client,'supports_shared_evidence',False) is True)
         system = self.instructions() + self.predicate_instructions() + (_wire_instructions() if compact else '')
+        from branch_evidence import branch_numbers, requested_branches, scope_branch_quote
+        if branch_numbers(claim.text) or requested_branches(question):
+            system += _BRANCH_AUDIT
+            scope_branch_quote(claim, sources, question)
+        from evidence_quantities import scope_distance_quote
+        if scope_distance_quote(claim, sources, question):
+            system += _BOUND_AUDIT
         if predicate_ids:
             system += ' source_predicate (sp) — массив ID опорных фраз из quotes, не переписывай их текст. Выбери опору всех частей claim.'
         documentary = is_document_report(claim.text)
@@ -783,9 +794,9 @@ class EvidenceAuditor:
             from llm_contract import StructuredOutputTruncated
             raise StructuredOutputTruncated('Evidence comparison output truncated')
         assessment = _decode_comparison(json.loads(response.text), compact,predicates)
-        return self.evaluate(claim, sources, assessment, scope_sources=evidence_sources)
+        return self.evaluate(claim, sources, assessment, scope_sources=evidence_sources, question=question)
 
-    def evaluate(self, claim, sources, assessment, *, scope_sources=None):
+    def evaluate(self, claim, sources, assessment, *, scope_sources=None, question=''):
         """Apply the same deterministic guards to single and batched audits."""
         self.guard_rejection = self.guard_adjustment = None
         self.guard_details = None
@@ -798,6 +809,35 @@ class EvidenceAuditor:
             raise ValueError('Evidence audit returned an empty subject')
         if not assessment.claim_predicate.strip() or not assessment.source_predicate.strip():
             raise ValueError('Evidence audit did not compare predicates')
+        from evidence_quantities import distance_evidence_issue
+        if issue := distance_evidence_issue(claim.text, claim.evidence_quote, assessment.source_predicate, question):
+            self.guard_rejection = issue
+            return False
+        from answer_requirements import timeline_evidence_issue
+        if issue := timeline_evidence_issue(question, claim.text, claim.evidence_quote):
+            self.guard_rejection = issue
+            return False
+        from evidence_grammar import ambiguous_timing_issue, quoted_document_issue, recipient_deadline_issue
+        if issue := recipient_deadline_issue(claim.text, claim.evidence_quote, assessment.source_predicate):
+            self.guard_rejection = issue
+            return False
+        cited_ids = getattr(claim, 'source_chunk_ids', ())
+        cited_sources = [source for source in (scope_sources or sources) if source.get('chunk_id') in cited_ids]
+        if issue := quoted_document_issue(claim.text, claim.evidence_quote, cited_sources):
+            self.guard_rejection = issue
+            return False
+        if issue := ambiguous_timing_issue(claim.text, question, cited_sources):
+            self.guard_rejection = issue
+            return False
+        from branch_evidence import branch_evidence_issue, requested_branches
+        branch_request = requested_branches(question)
+        inherited = branch_request[0] if len(branch_request) == 1 else None
+        full_sources = sources if scope_sources is None else scope_sources
+        if issue := branch_evidence_issue(claim.text, claim.evidence_quote, (row['text'] for row in full_sources),
+                                          predicate=assessment.source_predicate, inherited=inherited):
+            self.guard_rejection = 'branch_scope'
+            self.guard_details = issue
+            return False
         if scope := suggested_speech_scope(claim, sources if scope_sources is None else scope_sources):
             self.guard_rejection = 'suggested_speech_scope'
             self.guard_details = scope
@@ -910,6 +950,12 @@ class EvidenceAuditor:
     def _batch(self, claims, sources, model, *, answer_context='', question='', think=False):
         from model_profiles import get_profile
         from verifier import _quote_source_ids
+        from branch_evidence import branch_numbers, requested_branches, scope_branch_quote
+        from evidence_quantities import scope_distance_quote
+        has_distance_proof = False
+        for claim in claims:
+            scope_branch_quote(claim, sources, question)
+            has_distance_proof = scope_distance_quote(claim, sources, question) or has_distance_proof
         packets = []
         for index, claim in enumerate(claims):
             cited = [{'chunk_id': s['chunk_id'], 'text': self.source_context(s['text'], claim.evidence_quote)}
@@ -929,6 +975,10 @@ class EvidenceAuditor:
             ' Проверь каждый элемент items независимо, только по его собственным sources и quote. '
             'Не используй сведения другого элемента. Верни ровно одну оценку на каждый id; '
             'сохрани id без изменений и заполни все поля сравнения.')
+        if requested_branches(question) or any(branch_numbers(claim.text) for claim in claims):
+            system += _BRANCH_AUDIT
+        if has_distance_proof:
+            system += _BOUND_AUDIT
         packet = {'question':question,'answer_context':answer_context[:700],'items':packets}
         predicates = None
         if compact and getattr(self.client,'supports_shared_evidence',False) is True:
@@ -999,6 +1049,6 @@ class EvidenceAuditor:
             auditor = EvidenceAuditor(self.client, self.bounded_sources)
             evidence_sources = [source for source in sources if source['chunk_id'] in claim.source_chunk_ids]
             supported = auditor.evaluate(claim, packet['sources'], assessments[packet['id']],
-                scope_sources=evidence_sources)
+                scope_sources=evidence_sources, question=question)
             results.append((supported, auditor))
         return results

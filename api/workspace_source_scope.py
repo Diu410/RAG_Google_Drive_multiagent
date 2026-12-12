@@ -17,6 +17,13 @@ def source_path(value: str) -> str:
     return value
 
 
+def require_source_path(scope, path: str) -> str:
+    if scope is not None and not WorkspaceSourceScope.model_validate(scope).contains(path):
+        from assistant_models import AssistantError
+        raise AssistantError('Запрошенный файл находится вне выбранной области источников.', 409)
+    return path
+
+
 class WorkspaceSourceScope(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 

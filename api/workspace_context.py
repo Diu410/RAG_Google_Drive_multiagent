@@ -1,6 +1,7 @@
 """Question-directed literal passages within an explicitly selected file."""
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from pathlib import Path
 
@@ -41,13 +42,65 @@ def _safe_ranges(content, spans):
     return output
 
 
+def _surrounding_span(content, boundaries, anchor, width):
+    index = min(bisect_right(boundaries, anchor) - 1, len(boundaries) - 2)
+    left, right = boundaries[index:index + 2]
+    if right - left > width:
+        # A long sentence or table row cannot always fit. Centre on the hit
+        # rather than making it the last thing visible before a condition.
+        left = max(0, min(anchor - width // 3, len(content) - width))
+        return left, left + width
+    # Keep a following qualifier and a preceding label if they fit together.
+    if index + 2 < len(boundaries) and boundaries[index + 2] - left <= width:
+        right = boundaries[index + 2]
+    if index > 0 and right - boundaries[index - 1] <= width:
+        left = boundaries[index - 1]
+    return left, right
+
+
+def _boundaries(content, path):
+    breaks = (r'\n[ \t]*\n+|(?<=[.!?;])\s+' if Path(path).suffix.casefold() == '.pdf' else
+              r'\n+|(?<=[.!?;])\s+')
+    return sorted({0, len(content), *(match.end() for match in re.finditer(breaks, content))})
+
+
+def _anchor_span(content, boundaries, anchor, text, width, wanted):
+    if len(text) > width:
+        hits = [match for match in _WORDS.finditer(text) if lexical_key(match[0]) in wanted]
+        hit = max(hits, default=None, key=lambda match: (any(c.isdigit() for c in match[0]), len(match[0])))
+        return _surrounding_span(content, boundaries, anchor + (hit.start() if hit else 0), width)
+    stop = anchor + len(text)
+    left = boundaries[bisect_right(boundaries, anchor) - 1]
+    right_index = bisect_left(boundaries, stop)
+    right = boundaries[right_index]
+    if right - left > width:
+        left = max(0, min(anchor - (width - len(text)) // 3, len(content) - width))
+        return left, left + width
+    if right_index + 1 < len(boundaries) and boundaries[right_index + 1] - left <= width:
+        right = boundaries[right_index + 1]
+    return left, right
+
+
 def file_passages(question, path, content, limit, *, broad=False, score=20.0,
-                  found_by='workspace_file_reference', preferred_text=''):
+                  found_by='workspace_file_reference', preferred_text='', preferred_start=None,
+                  anchor_only=False):
     """Keep source offsets and literal text; never join distant passages as a quote."""
     limit = max(1, limit)
     length = len(content)
+    anchor = -1
+    if preferred_text:
+        if preferred_start is None:
+            anchor = content.find(preferred_text)
+        elif content.startswith(preferred_text, preferred_start):
+            anchor = preferred_start
+    if anchor_only and anchor < 0:
+        return []
     if length <= limit:
         spans, selection = [(0, length)], 'complete'
+    elif anchor_only:
+        spans = [_anchor_span(content, _boundaries(content, path), anchor, preferred_text, min(limit, 2400),
+                              _terms(question))]
+        selection = 'anchored_passage'
     else:
         slots = min(6 if broad or _OVERVIEW.search(question) else 3, max(1, limit // 240))
         width = max(1, limit // slots)
@@ -66,19 +119,24 @@ def file_passages(question, path, content, limit, *, broad=False, score=20.0,
         ranked = sorted(range(len(windows)),
                         key=lambda i: (-sum(weights[t] for t in terms[i]), i))
         chosen = []
-        anchor = content.find(preferred_text) if preferred_text else -1
-        if anchor >= 0 and not (broad or _OVERVIEW.search(question)):
+        overview = broad or bool(_OVERVIEW.search(question))
+        if not overview:
+            boundaries = _boundaries(content, path)
+        if anchor >= 0 and not overview:
             # A semantic match may use none of the question's words. Preserve
             # its literal position instead of falling back to the file's start.
-            start = max(0, min(anchor - min(120, width // 4), length - width))
-            chosen.append((start, start + width))
-        if wanted and frequency and not (broad or _OVERVIEW.search(question)):
+            chosen.append(_anchor_span(content, boundaries, anchor, preferred_text, width, wanted))
+        if wanted and frequency and not overview:
             for index in ranked:
                 if len(chosen) >= slots:
                     break
                 if not terms[index]:
                     break
                 start, end = windows[index]
+                hits = [(weights.get(lexical_key(match[0]), 0), match.start())
+                        for match in _WORDS.finditer(content, start, end)]
+                _, best = max(hits, default=(0, start), key=lambda row: row[0])
+                start, end = _surrounding_span(content, boundaries, best, width)
                 # Adjacent overlapping windows should not crowd out other facts.
                 if all(min(end, b) <= max(start, a) for a, b in chosen):
                     chosen.append((start, end))

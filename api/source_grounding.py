@@ -9,7 +9,7 @@ from command_intent import command_text
 
 _LIBRARY_REQUEST = re.compile(
     r'\b(?:импортирован\w*\s+библиотек\w*|библиотек\w*\s+(?:документ\w*|источник\w*)|'
-    r'(?:загруженн|импортирован)\w*\s+документ\w*|document\s+library|imported\s+(?:library|documents)|'
+    r'(?:загруженн|импортирован)\w*\s+(?:документ|материал)\w*|document\s+library|imported\s+(?:library|documents)|'
     r'document\s+(?:rag|graphrag))\b', re.IGNORECASE,
 )
 _LIBRARY_CONTENT_REQUEST = re.compile(
@@ -57,6 +57,22 @@ def requests_workspace_evidence(question: str) -> bool:
                    r'\b(?:according to|from|in)\s+(?:the\s+|these\s+|our\s+|my\s+)?'
                    r'(?:files?|documents?|sources?|workspace|folder)\b',
                    text, re.I))
+
+
+def workspace_source_followup(question: str) -> bool:
+    """A source-only direction can carry the previous factual question."""
+    return bool(re.fullmatch(
+        r'(?:(?:а|ну|тогда)\s+)?(?:(?:посмотри|поищи|проверь|глянь|найди)(?:те)?\s+)?'
+        r'(?:в\s+(?:(?:этой|выбранной|текущей|локальной)\s+)?(?:папке|директории)|'
+        r'(?:в|по)\s+(?:локальн\w*\s+)?(?:файлам|файлах|документам|документах))'
+        r'(?:[ ,]+(?:пожалуйста|фортуна|тупень|балбес))?[?!.]*', question.strip(), re.I))
+
+
+def workspace_identity_name(question: str) -> str:
+    """Recognize a bare name without treating a common noun as a local topic."""
+    match = re.fullmatch(r'(?:кто\s+так(?:ой|ая|ое)|who\s+is)\s+(.+?)[?!. ]*', question.strip(), re.I)
+    name = match[1].strip(' «»"“”') if match else ''
+    return name if re.fullmatch(r'[А-ЯЁA-Z][^\W\d_]{2,}(?:[ -][А-ЯЁA-Z][^\W\d_]{2,}){0,2}', name) else ''
 
 
 def factual_query(question: str) -> str:

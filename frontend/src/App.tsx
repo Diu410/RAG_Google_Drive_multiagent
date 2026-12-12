@@ -35,8 +35,8 @@ import {
 } from "lucide-react";
 import { api, post, streamJsonLines, upload } from "./api";
 import { processAssistantStream, processAssistantLive } from "./assistant";
-import type {WorkspaceSourceScope} from './assistant';
-import {sourceScopeLabel, AnswerSources} from './WorkspaceSources';
+import type {RagAnswerMode, WorkspaceSourceScope} from './assistant';
+import {sourceScopeLabel, AnswerSources, RelatedPassages} from './WorkspaceSources';
 import {WorkspaceIndexDetails, type WorkspaceIndexStatus, type WorkspaceIndexResult} from './WorkspaceIndexDetails';
 import { useChats } from "./useChats";
 import { useModelStatus } from "./useModelStatus";
@@ -159,6 +159,8 @@ export default function App() {
   const [workspaceIndexRefresh, setWorkspaceIndexRefresh] = useState(0);
   const [workspaceIndexChecking, setWorkspaceIndexChecking] = useState(false);
   const [sourceSelection, setSourceSelection] = useState<{workspace_id: string; scope: WorkspaceSourceScope} | null>(null);
+  const [ragAnswerMode, setRagAnswerMode] = useState<RagAnswerMode>(() =>
+    localStorage.getItem('kontur-rag-answer-mode') === 'context' ? 'context' : 'strict');
   const workspaceReadRequest = useRef(0);
   const [documentsOpen, setDocumentsOpen] = useState(false),
     [docs, setDocs] = useState<Doc[]>([]),
@@ -194,10 +196,9 @@ export default function App() {
     discardRecording = useRef(false),
     partialRequest = useRef(0);
   const chat = chats.find((c) => c.id === active);
-  const sourceScope: WorkspaceSourceScope = sourceSelection && workspace && sourceSelection.workspace_id === workspace.id
-    ? sourceSelection.scope : {kind: 'workspace'};
-  function selectSources(scope: WorkspaceSourceScope) {
-    if (workspace) setSourceSelection({workspace_id: workspace.id, scope});
+  const sourceScope = sourceSelection?.workspace_id === workspace?.id ? sourceSelection?.scope ?? null : null;
+  function selectSources(scope: WorkspaceSourceScope | null) {
+    setSourceSelection(workspace && scope ? {workspace_id: workspace.id, scope} : null);
   }
   const locked = busy || recording || switchingModel || loadingChat;
   useEffect(() => {
@@ -414,6 +415,7 @@ export default function App() {
            workspace_id: c.messages.at(-1)?.workspace_id,
            workspace_directory: c.messages.at(-1)?.workspace_directory,
            source_scope: c.messages.at(-1)?.source_scope,
+           rag_answer_mode: c.messages.at(-1)?.rag_answer_mode,
           live_mode: true,
         },
         (event) => {
@@ -562,6 +564,7 @@ export default function App() {
         workspace_id:graphSelection ? graphSelection.workspace_id : c.messages.at(-1)?.workspace_id,graph_selection:graphSelection,
         workspace_directory:graphSelection ? undefined : c.messages.at(-1)?.workspace_directory,
         source_scope:graphSelection ? undefined : c.messages.at(-1)?.source_scope,
+        rag_answer_mode:c.messages.at(-1)?.rag_answer_mode,
       }, event => {
         if (event.type === "task" && event.task_id) {liveTaskId.current = event.task_id;setVoiceState('Готовлю ответ…');}
         if (event.type === "progress" && event.message) setVoiceState(event.message);
@@ -617,7 +620,8 @@ export default function App() {
         messages: [
           ...(chat?.messages || []),
           { id:crypto.randomUUID(), role: "user", content: text.trim(), timestamp: stamp(),
-            workspace_id:workspace?.id ?? null, source_scope:workspace ? sourceScope : null,
+            workspace_id:workspace?.id ?? null, source_scope:sourceScope,
+            rag_answer_mode:workspace ? ragAnswerMode : undefined,
             workspace_directory:workspaceListing?.workspace.id === workspace?.id ? workspaceListing?.path : undefined },
         ],
       };
@@ -1103,6 +1107,17 @@ export default function App() {
               <option value="BALANCED">BALANCED</option>
               <option value="REASONING">REASONING</option>
             </select>
+            {workspace && <select aria-label="Режим ответа по документам" value={ragAnswerMode}
+              disabled={locked || liveRunning}
+              title="Строгий ответ или ответ с дополнительными цитатами по теме"
+              onChange={event => {
+                const mode = event.target.value === 'context' ? 'context' : 'strict';
+                setRagAnswerMode(mode);
+                localStorage.setItem('kontur-rag-answer-mode', mode);
+              }}>
+              <option value="strict">Строгий</option>
+              <option value="context">С контекстом</option>
+            </select>}
             <button
               className="icon"
               aria-label="Скачать переписку"
@@ -1130,6 +1145,7 @@ export default function App() {
                 <time>{date(m.timestamp)}</time>
               </div>
               <SafeMarkdown>{m.content}</SafeMarkdown>
+              <RelatedPassages passages={m.verification?.review_details?.related_passages} />
               {m.interpretation?.status==='INTERPRETATION' && <small>Интерпретация модели отделена от сведений источников; проверены её основания, не доказан сам вывод.</small>}
               {m.context_memory?.compacted && <small>Контекст диалога сжат. Полная история сохранена.</small>}
               {m.task_policy?.kind==='LONG' && <small>Длительная задача · результаты шагов сохранены в журнале.</small>}
@@ -1145,6 +1161,8 @@ export default function App() {
                     <strong>
                       {m.verification.review_mode === 'CALCULATION'
                         ? "Вычисление по источнику"
+                        : m.verification.review_mode === 'RETRIEVAL'
+                        ? "Охват поиска"
                         : m.verification.review_mode === 'CONTEXTUAL'
                         ? "Сверка с источниками"
                         : m.strategy === "WORKSPACE_QA"
@@ -1155,7 +1173,16 @@ export default function App() {
                     </strong>
                     <span>
                         Проверка:{" "}
-                        {m.verification.review_mode === 'CALCULATION' ? 'исходные метки и расчёт проверены программно' : m.verification.review_mode === 'CONTEXTUAL' ? ({
+                        {m.verification.review_mode === 'CALCULATION' ? 'исходные метки и расчёт проверены программно' :
+                        m.verification.review_mode === 'RETRIEVAL' ? 'поиск завершён с ограничениями' :
+                        m.verification.review_details?.publication_filtered ? ({
+                          PARTIALLY_SUPPORTED: 'показана проверенная часть',
+                          UNSUPPORTED: 'сведения в черновике не подтверждены',
+                          CONFLICTING: 'в черновике есть противоречия источникам',
+                          INSUFFICIENT_INFORMATION: 'в найденных фрагментах недостаточно сведений',
+                          UNAVAILABLE: 'проверка не завершена',
+                        } as Record<string, string>)[m.verification.status] || m.verification.status :
+                        m.verification.review_mode === 'CONTEXTUAL' ? ({
                           SUPPORTED: 'смысловых замечаний не выявлено',
                           PARTIALLY_SUPPORTED: 'есть интерпретации или неподтверждённые сведения',
                           UNSUPPORTED: 'есть неподтверждённые утверждения',
@@ -1172,6 +1199,7 @@ export default function App() {
                           UNSUPPORTED: "не подтверждено",
                           CONFLICTING: "источники противоречат",
                           INSUFFICIENT_INFORMATION: "недостаточно информации",
+                          SCOPE_LIMITED: "проверена часть доступных материалов",
                           UNAVAILABLE: "недоступна",
                         } as Record<string, string>
                       )[m.verification.status] || m.verification.status}
@@ -1190,6 +1218,13 @@ export default function App() {
                   )}
                   <details>
                     <summary>Детали проверки</summary>
+                    {m.verification.review_details?.question_coverage?.complete === false && <div>
+                      <p>Части вопроса без подтверждённого ответа</p>
+                      <ul>
+                        {m.verification.review_details.question_coverage.parts.filter(part => !part.covered)
+                          .map(part => <li key={part.id}>{part.asked}</li>)}
+                      </ul>
+                    </div>}
                     {m.verification.claims.map((c, n) => (
                       <p key={n}>
                         <b>{c.status}</b>
@@ -1229,6 +1264,19 @@ export default function App() {
                       </p>
                     )}
                   </details>
+                  {m.verification.review_details?.publication_filtered &&
+                    !!m.verification.review_details.draft_verification?.claims.length && (
+                    <details>
+                      <summary>Сверка черновика</summary>
+                      {m.verification.review_details.draft_verification.claims.map((claim, index) => (
+                        <p key={index}>
+                          <b>{claim.status}</b>{` — ${claim.text}`}
+                          {claim.evidence_quote && <><br />Цитата: «{claim.evidence_quote}»</>}
+                          {claim.note && <><br />Замечание: {claim.note}</>}
+                        </p>
+                      ))}
+                    </details>
+                  )}
                 </div>
               )}
               {m.role === 'assistant' && <AnswerSources sources={m.results} context={m.context} />}
@@ -1750,8 +1798,11 @@ export default function App() {
               </span>
             </div>
             {workspace && <details className="source-scope-picker">
-              <summary><b>Источники:</b> {sourceScopeLabel(sourceScope)}</summary>
+              <summary><b>Источники:</b> {sourceScope ? sourceScopeLabel(sourceScope) : 'Авто'}</summary>
               <div className="source-scope-options">
+              <button type="button" disabled={locked || liveRunning} onClick={() => selectSources(null)}>
+                Авто
+              </button>
               <button type="button" disabled={locked || liveRunning} onClick={() => selectSources({kind:'workspace'})}>
                 Вся рабочая папка
               </button>
@@ -1762,13 +1813,13 @@ export default function App() {
               {workspaceFile && <>
                 <button type="button" disabled={locked || liveRunning}
                   onClick={() => selectSources({kind:'files',files:[workspaceFile.path]})}>Только этот файл</button>
-                <button type="button" disabled={locked || liveRunning || sourceScope.kind === 'files' && sourceScope.files.length >= 100}
+                <button type="button" disabled={locked || liveRunning || sourceScope?.kind === 'files' && sourceScope.files.length >= 100}
                   onClick={() => selectSources({kind:'files', files:[...new Set([
-                    ...(sourceScope.kind === 'files' ? sourceScope.files : []), workspaceFile.path])]})}>
+                    ...(sourceScope?.kind === 'files' ? sourceScope.files : []), workspaceFile.path])]})}>
                   Добавить файл к источникам
                 </button>
               </>}
-              {sourceScope.kind === 'files' && <ul>{sourceScope.files.map(path => <li key={path}>
+              {sourceScope?.kind === 'files' && <ul>{sourceScope.files.map(path => <li key={path}>
                 {path} <button type="button" aria-label={`Исключить ${path}`}
                   disabled={locked || liveRunning || sourceScope.files.length === 1}
                   onClick={() => {

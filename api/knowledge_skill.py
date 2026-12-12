@@ -54,6 +54,7 @@ class KnowledgeSkill:
 
     async def execute(self, inputs: dict, execution) -> ToolResult:
         query_input = QueryInput.model_validate(inputs)
+        local_graph = bool(query_input.workspace_id and inputs.get('_graph_focus'))
         session_id = execution.task.session_id
         model = query_input.model.value
         retrieval_question = inputs.get('_retrieval_question') or query_input.question
@@ -118,6 +119,8 @@ class KnowledgeSkill:
                 }
                 if use_graph:
                     result["graph"] = chain_response.get("graph")
+                if local_graph:
+                    result['workspace_id'] = query_input.workspace_id
                 if not result["results"]:
                     result["final"] = "В локальных документах недостаточно информации для ответа."
                 action.output = {'source_count': len(result['results']),
@@ -125,7 +128,7 @@ class KnowledgeSkill:
                                                         for source in result['results']),
                                  'graph_source_count': sum('semantic_graph' in source.get('found_by', [])
                                                            for source in result['results'])}
-        from answer_publication import preserve_answer
+        from answer_publication import preserve_answer, publish_workspace_answer
         from answer_review import contextual_review_enabled
         contextual = contextual_review_enabled()
         draft_answer = result.get('draft', result['final'])
@@ -140,7 +143,8 @@ class KnowledgeSkill:
             result.update(revised)
             preserve_answer(execution, query_input.question, {'draft': draft_answer, **result}, contextual=contextual)
         verification = None
-        if not query_input.live_mode and route.strategy != QueryStrategy.GENERAL_CHAT and result.get("results"):
+        if ((not query_input.live_mode or local_graph) and route.strategy != QueryStrategy.GENERAL_CHAT
+                and result.get('results')):
             draft = result['final']
             async with execution.action('VERIFY_RESPONSE') as action:
                 result["final"], verification = await asyncio.to_thread(
@@ -157,4 +161,5 @@ class KnowledgeSkill:
                 result.setdefault('draft', draft)
         result["verification"] = verification
         preserve_answer(execution, query_input.question, {'draft': draft_answer, **result}, contextual=contextual)
-        return ToolResult(success=True, tool=self.name, summary="Knowledge query completed", data=result)
+        return ToolResult(success=True, tool=self.name, summary="Knowledge query completed",
+                          data=publish_workspace_answer(result, query_input.question))

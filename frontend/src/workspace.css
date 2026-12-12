@@ -60,3 +60,8 @@
 .workspace-source {padding:10px 0;border-bottom:1px solid #e0e7db;}
 .workspace-source p {font-size:11px;color:var(--muted);}
 .workspace-sources pre {max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;}
+.related-passages {margin:12px 0;padding:12px 14px;border:1px solid #dfe7db;border-radius:10px;background:#f4f7f1;}
+.related-passages > p,.related-passages figcaption {color:#687860;font-size:12px;}
+.related-passages figure {margin:8px 0;}
+.related-passages blockquote {margin:0 0 2px;padding-left:9px;color:inherit;white-space:pre-wrap;}
+.related-passages figcaption {padding-left:12px;}

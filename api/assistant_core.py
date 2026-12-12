@@ -17,7 +17,8 @@ from pydantic_models import QueryResponse
 from query_router import QueryStrategy, route_by_rules
 from command_intent import (requests_file_open, requests_project_development,
                             requests_unsupported_file_change, negates_comparison)
-from source_grounding import requests_document_library, requests_workspace_evidence
+from source_grounding import (requests_document_library, requests_workspace_evidence,
+                              workspace_identity_name, workspace_source_followup)
 from workspace_intent import (display_file_target, is_contents_question, open_file_target, permits_workspace_operation,
                               references_active_file, references_created_file, asks_last_opened_file,
                               requests_active_file_read)
@@ -305,6 +306,7 @@ class AssistantCore:
                                                 {**interaction, 'source_scope': source_scope})
                     return await self._complete(request, session, task, execution, data, started)
             inputs = request.model_dump()
+            inputs['_workspace_retrieval_info'] = {}
             # Pending state is JSON-persisted. Keep the immutable selection's
             # tuple/list representation identical across confirmation turns.
             inputs['source_scope'] = request.source_scope.model_dump(mode='json') if request.source_scope else None
@@ -500,8 +502,15 @@ class AssistantCore:
                         selected = exact[0] if len(exact) == 1 else None
                     if pending and selected:
                         original = pending.get('original_question', '')
-                        verb = 'Открой файл' if re.search(r'\bоткрой\w*\b', original, re.I) else 'Прочитай файл'
-                        resume_file_question = f'{verb} {selected}'
+                        if pending.get('analysis') and original:
+                            resume_file_question = original
+                            inputs['_workspace_resolved_file'] = selected
+                            inputs['_workspace_choice_reply'] = request.question
+                            current_contract.set(replace(make_contract(original, request.workspace_id,
+                                                                      inputs.get('source_scope')), source='WORKSPACE'))
+                        else:
+                            verb = 'Открой файл' if re.search(r'\bоткрой\w*\b', original, re.I) else 'Прочитай файл'
+                            resume_file_question = f'{verb} {selected}'
                         if requests_file_open(original):
                             inputs['_workspace_open_authorization'] = original
                         await asyncio.to_thread(self.repository.clear_pending_plan, session.id)
@@ -666,11 +675,32 @@ class AssistantCore:
                     if contents_command:
                         direct_workspace_command = True
             explicit_workspace = requests_workspace_evidence(request.question)
+            required_workspace = explicit_workspace or request.source_scope is not None
             contract = current_contract.get()
+            redirected = False
+            if (precomputed_result is None and resume_plan is None and resume_file_question is None
+                    and self.workspace_skill and request.workspace_id and not request.graph_selection
+                    and workspace_source_followup(request.question)):
+                from answer_contract import information_request, question_kind
+                from source_grounding import overview_subject
+                prior = await asyncio.to_thread(self.repository.previous_user_input, session.id, task.id)
+                if information_request(prior) and is_single_information_request(prior):
+                    redirected = required_workspace = True
+                    contract = replace(contract, source='WORKSPACE', focus=question_kind(prior),
+                                       topic=overview_subject(prior), resolved_question=prior)
+                    current_contract.set(contract)
+                    inputs.update(question=prior, _retrieval_question=prior, _depends_on_history=True)
+                    async with execution.action('CONTEXTUALIZE_QUERY') as action:
+                        action.output = {'depends_on_history': True, 'topic': contract.topic,
+                                         'method': 'explicit_workspace_followup'}
+                else:
+                    precomputed_result = ToolResult(success=True, tool='workspace', summary='Missing search question',
+                        data={'final': 'Что нужно найти в выбранной папке?', 'context': '', 'results': [],
+                              'strategy': 'WORKSPACE_CLARIFICATION', 'workspace_id': request.workspace_id})
             if (precomputed_result is None and not request.workspace_id
                     and contract.source == 'AUTO'):
                 current_contract.set(replace(contract, source='LIBRARY' if explicit_workspace else 'CONVERSATION'))
-            if (precomputed_result is None and resume_plan is None and resume_file_question is None
+            if (precomputed_result is None and not redirected and resume_plan is None and resume_file_question is None
                     and not direct_workspace_command and not named_workspace_query and not active_file_context
                     and current_contract.get().source != 'CONVERSATION'
                     and history and self.conversation_resolver
@@ -720,7 +750,28 @@ class AssistantCore:
             workspace_match = workspace_answer and (
                 contents_command or named_workspace_query or self.workspace_skill.matches(request.question, planning_text))
             route = None
-            if workspace_answer and not (workspace_match or explicit_workspace or grounded_followup):
+            name_matches = []
+            if workspace_answer and not (workspace_match or required_workspace or grounded_followup):
+                if name := workspace_identity_name(planning_text):
+                    async with execution.action('FIND_WORKSPACE_NAME', {'name': name}) as action:
+                        budget = await asyncio.to_thread(self.workspace_skill.response_budget, planning_text, request.model.value)
+                        probe_coverage = {}
+                        try:
+                            candidates = await asyncio.to_thread(self.workspace_skill.relevant_context,
+                                planning_text, request.workspace_id, False, budget.max_source_characters,
+                                semantic=False, source_scope=inputs.get('source_scope'), retrieval_info=probe_coverage)
+                        except AssistantError as exc:
+                            if exc.status_code not in {404, 409}:
+                                raise
+                            candidates = []
+                        name_match = re.compile(r'(?<!\w)' + re.escape(name) + r'(?!\w)', re.I)
+                        name_matches = [row for row in candidates if name_match.search(row['content'])]
+                        action.output = {'matching_sources': len({row['path'] for row in name_matches})}
+                        if name_matches:
+                            inputs.update(_workspace_matches=name_matches, _workspace_context_requested=True,
+                                          _workspace_retrieval_info=probe_coverage, _response_budget=budget)
+                            required_workspace = True
+            if workspace_answer and not (workspace_match or required_workspace or grounded_followup):
                 try:
                     async with execution.action('ROUTE_TOOL', {'question': planning_text}) as action:
                         route = await asyncio.to_thread(self.workspace_skill.route_ambiguous,
@@ -730,7 +781,7 @@ class AssistantCore:
                     logger.warning('Workspace tool routing unavailable; using lexical fallback')
                 if route and route.route == WorkspaceRoute.DOCUMENT_LIBRARY:
                     route = None
-                if route and route.route in {WorkspaceRoute.GENERAL_CHAT, WorkspaceRoute.KNOWLEDGE}:
+                if route and route.confidence >= .65 and route.route in {WorkspaceRoute.GENERAL_CHAT, WorkspaceRoute.KNOWLEDGE}:
                     current_contract.set(replace(current_contract.get(), source='CONVERSATION'))
             if (agent_plan is None and precomputed_result is None and self.agent_planner
                     and resume_file_question is None and not pending
@@ -785,7 +836,9 @@ class AssistantCore:
             if workspace_answer and agent_plan is None and current_contract.get().source != 'CONVERSATION':
                 routing_question = planning_text
                 workspace_plan = self.workspace_skill.plan(request.question, routing_question)
-                if workspace_match:
+                if name_matches:
+                    skill = self.workspace_skill
+                elif workspace_match:
                     skill = self.workspace_skill
                     inputs['_workspace_command_question'] = contents_command or routing_question
                     if workspace_plan:
@@ -808,6 +861,7 @@ class AssistantCore:
                                 budget.max_source_characters,
                                 inputs.get('_workspace_active_file', ''),
                                 source_scope=inputs.get('source_scope'),
+                                retrieval_info=inputs['_workspace_retrieval_info'],
                             )
                         except AssistantError as exc:
                             if exc.status_code not in {404, 409}:
@@ -830,7 +884,7 @@ class AssistantCore:
                         inputs['_workspace_command_question'] = routing_question
                         skill = self.workspace_skill
                     else:
-                        if explicit_workspace or grounded_followup or route or current_contract.get().source == 'WORKSPACE':
+                        if required_workspace or grounded_followup or route or current_contract.get().source == 'WORKSPACE':
                             from task_policy import ensure_answer_policy
                             await ensure_answer_policy(execution, request.model.value)
                             budget = await asyncio.to_thread(
@@ -844,6 +898,7 @@ class AssistantCore:
                                     budget.max_source_characters,
                                     inputs.get('_workspace_active_file', ''),
                                     source_scope=inputs.get('source_scope'),
+                                    retrieval_info=inputs['_workspace_retrieval_info'],
                                 )
                             except AssistantError as exc:
                                 if exc.status_code not in {404, 409}:
@@ -946,9 +1001,10 @@ class AssistantCore:
                 text=('Достигнут лимит времени задачи. Выполненные действия сохранены в журнале; '
                     'незавершённая работа не считается выполненной.' if isinstance(exc,GenerationDeadlineExceeded) else
                     'Не удалось безопасно вместить контекст диалога: '+str(exc)+' Полная история сохранена.')
-                from answer_publication import timed_out_answer
+                from answer_publication import publish_workspace_answer, timed_out_answer
                 recovered = timed_out_answer(execution) if isinstance(exc, GenerationDeadlineExceeded) else None
-                data = recovered or {'final':text, 'plan_status':'INCOMPLETE','strategy':'TASK_INCOMPLETE'}
+                data = (publish_workspace_answer(recovered, request.question) if recovered else
+                        {'final':text, 'plan_status':'INCOMPLETE','strategy':'TASK_INCOMPLETE'})
                 if any(paths):
                     data['final']+='\n\nУже сохранены файлы: '+', '.join('`'+p+'`' for p in paths if p)+'.'
                     if data.get('verification'):
@@ -988,6 +1044,11 @@ class AssistantCore:
         contract = current_contract.get()
         if data.get('verification') and contract:
             data['final'], data['verification'] = publish_reviewed_answer(data['final'],data['verification'])
+        if (request.rag_answer_mode == 'context' and data.get('strategy') == 'WORKSPACE_QA'
+                and data.get('results') and data.get('verification')):
+            from related_passages import add_related_passages
+            data['verification'] = add_related_passages(
+                contract.resolved_question if contract else request.question, data['results'], data['verification'])
         if (contract and contract.allow_interpretation and data.get('results')
                 and data.get('plan_status') != 'INCOMPLETE'):
             from answer_interpretation import append_interpretation

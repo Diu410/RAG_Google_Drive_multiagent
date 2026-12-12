@@ -109,7 +109,7 @@ class AnswerContract:
 
 def make_contract(question, workspace_id=None, source_scope=None):
     from query_router import route_by_rules, QueryStrategy
-    from source_grounding import requests_document_library, overview_subject
+    from source_grounding import overview_subject, requests_document_library, requests_workspace_evidence
     from conversation_context import asks_history_question
     route = route_by_rules(question)
     social = bool(route and route.strategy == QueryStrategy.GENERAL_CHAT)
@@ -117,7 +117,8 @@ def make_contract(question, workspace_id=None, source_scope=None):
     source = ('HISTORY' if asks_history_question(question) else
               'CONVERSATION' if social else
               'LIBRARY' if requests_document_library(question) else
-              'WORKSPACE' if workspace_id and (information_request(question) or opinion) else 'AUTO')
+              'WORKSPACE' if workspace_id and (source_scope is not None or requests_workspace_evidence(question)
+                                               or information_request(question) or opinion) else 'AUTO')
     return AnswerContract(question=question, source=source, focus=question_kind(question),
         allow_interpretation=opinion, workspace_id=workspace_id, source_scope=source_scope,
         topic=overview_subject(question), resolved_question=question,

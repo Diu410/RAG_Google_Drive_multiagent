@@ -248,6 +248,13 @@ class AssistantRepository:
     def last_answer_topic(self, session_id, workspace_id, source_scope):
         return self.last_workspace_contract(session_id, workspace_id, source_scope).get('topic', '')
 
+    def previous_user_input(self, session_id, task_id):
+        with closing(self.connection_factory()) as conn:
+            row = conn.execute('''SELECT user_input FROM assistant_tasks
+                WHERE session_id=? AND rowid < (SELECT rowid FROM assistant_tasks WHERE id=?)
+                ORDER BY rowid DESC LIMIT 1''', (session_id, task_id)).fetchone()
+        return row[0] if row else ''
+
     def last_workspace_contract(self, session_id, workspace_id, source_scope):
         from query_router import QueryStrategy, route_by_rules
         from workspace_source_scope import WorkspaceSourceScope
@@ -296,6 +303,8 @@ class AssistantRepository:
             data['source_scope'] = request.source_scope.fingerprint()
         if request.workspace_directory is not None:
             data['workspace_directory'] = request.workspace_directory
+        if request.rag_answer_mode != 'strict':
+            data['rag_answer_mode'] = request.rag_answer_mode
         return json.dumps(data, sort_keys=True, ensure_ascii=False)
 
     def saved_response(self, session_id, request):
@@ -308,7 +317,7 @@ class AssistantRepository:
         if not row:
             return None
         if row['request_fingerprint'] != self._request_fingerprint(request):
-            raise ValueError('Request id was already used for another question or source')
+            raise ValueError('Request id was already used with different answer parameters')
         from pydantic_models import QueryResponse
         response = QueryResponse.model_validate_json(row['response'])
         response.task_status = TaskStatus.COMPLETED

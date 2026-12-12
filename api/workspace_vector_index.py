@@ -227,43 +227,36 @@ class WorkspaceVectorIndex:
         store = self.vectorstore_getter()
         if store is None:
             return []
-        if score_threshold is not None and not any(
-                item.readable and item.content_hash and item.vector_status == 'INDEXED'
-                and item.vector_hash == item.content_hash
-                and (source_scope is None or source_scope.contains(item.relative_path))
-                for item in self.repository.indexed_files(workspace_id)):
+        current = {item.relative_path: item.content_hash for item in self.repository.indexed_files(workspace_id)
+                   if item.readable and item.content_hash and item.vector_status == 'INDEXED'
+                   and item.vector_hash == item.content_hash
+                   and (source_scope is None or source_scope.contains(item.relative_path))}
+        if not current:
             return []
         IndexTransactions(self.repository.connection_factory).recover({'workspace_collection': store})
-        where = {"workspace_id": workspace_id}
-        if source_scope is not None and source_scope.kind != 'workspace':
-            paths = [item.relative_path for item in self.repository.indexed_files(workspace_id)
-                     if item.readable and source_scope.contains(item.relative_path)
-                     and item.content_hash and item.vector_status == 'INDEXED'
-                     and item.vector_hash == item.content_hash]
-            if not paths:
-                return []
-            # Filter before vector selection. Post-filtering top-k alone lets
-            # unrelated folders crowd all selected sources out of the result.
-            where = {'$and': [where, {'relative_path': {'$in': paths}}]}
+        # Filter before top-k even for a whole workspace. An exact per-file
+        # hash comparison below covers a hash shared by two different paths.
+        where = {'$and': [{'workspace_id': workspace_id}, {'relative_path': {'$in': list(current)}},
+                          {'content_hash': {'$in': sorted(set(current.values()))}}]}
+        fetch_limit = min(32, max(limit, 3 * limit))
         documents = ([doc for doc, _ in store.similarity_search_with_relevance_scores(
-            question, k=limit, filter=where, score_threshold=score_threshold)] if score_threshold is not None else
-            store.similarity_search(question, k=limit, filter=where))
-        output = [{
-            "path": document.metadata.get("relative_path") or document.metadata.get("source", ""),
-            "content": document.page_content, "score": 1.0, "matched": [],
-            "chunk_id": document.metadata.get('chunk_id', ''),
-            "found_by": ["workspace_semantic"],
-        } for document in documents if document.page_content.strip()
-            and not is_secret_file(document.metadata.get('relative_path') or document.metadata.get('source', ''))]
-        unique = []
+            question, k=fetch_limit, filter=where, score_threshold=score_threshold)] if score_threshold is not None else
+            store.similarity_search(question, k=fetch_limit, filter=where))
+        grouped = {}
         seen = set()
-        for item in output:
-            signature = (item["path"], item["content"])
-            if signature not in seen:
-                unique.append(item); seen.add(signature)
-            if len(unique) >= limit:
-                break
-        return unique
+        for document in documents:
+            path = document.metadata.get('relative_path', '')
+            content = document.page_content
+            key = path, content
+            if (path not in current or current[path] != document.metadata.get('content_hash')
+                    or not content.strip() or is_secret_file(path) or key in seen):
+                continue
+            rows = grouped.setdefault(path, [])
+            if len(rows) < 2:
+                seen.add(key)
+                rows.append({'path':path,'content':content,'score':1.0,'matched':[],
+                             'chunk_id':document.metadata.get('chunk_id',''),'found_by':['workspace_semantic']})
+        return ([rows[0] for rows in grouped.values()] + [rows[1] for rows in grouped.values() if len(rows) > 1])[:limit]
 
     @consistent_read
     def graph_context(self, workspace_id: str, question: str, limit: int = 3):

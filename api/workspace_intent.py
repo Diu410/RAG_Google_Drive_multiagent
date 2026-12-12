@@ -13,6 +13,7 @@ _INSIDE = re.compile(
     r'(?P<file_marker>(?:файл|документ|заметк)\w*\s+|(?:the\s+)?file\s+)?(?P<target>.+?)\s*[?!]*$', re.I)
 _DIRECTORY_TARGET = re.compile(r'^(?:папк|директор|workspace|воркспейс|folder|directory)\w*\b', re.I)
 _PRONOUN_TARGET = re.compile(r'^(?:эт\w*|текущ\w*|данн\w*|нем|нём|ней|его|е[её]|it|this|that)\b', re.I)
+_QUOTE_ENDS = {'«': '»', '"': '"', '“': '”', "'": "'", chr(96): chr(96)}
 
 
 def directory_inventory_target(question):
@@ -35,8 +36,36 @@ def directory_inventory_target(question):
     return label
 
 
+def _quoted_label(text):
+    text = text.strip()
+    if not text or text[0] not in _QUOTE_ENDS:
+        return '', ''
+    end = text.find(_QUOTE_ENDS[text[0]], 1)
+    if end < 0:
+        return '', ''
+    label, tail = text[1:end].strip(), text[end + 1:]
+    if extension := re.match(r'^\.\w{1,10}(?=\s|[?!.]|$)', tail):
+        label += extension[0]
+        tail = tail[extension.end():]
+    return label, tail.strip(' \t,?!.')
+
+
+def quoted_file_question(text, *, require_marker=True):
+    """An explicit quoted filename followed by a question about its contents."""
+    match = _INSIDE.fullmatch(text)
+    if match and (match['file_marker'] or not require_marker):
+        label, tail = _quoted_label(match['target'])
+        if label and tail and not re.fullmatch(r'(?:вкратце|кратко|целиком|в\s+(?:папк|директор)\w*\s+.+)', tail, re.I):
+            return label
+    return ''
+
+
 def _literal_target(match, text):
     group = 'target' if match.re is _INSIDE else 1
+    if match.re is _INSIDE:
+        label, _ = _quoted_label(match.group(group))
+        if label:
+            return label
     target = match.group(group).strip().rstrip('?!.').strip(' "\'«»`“”')
     if re.fullmatch(r'md|markdown|txt|pdf|docx|html?|csv|tsv|json',target,re.I):
         label=re.search(r'((?:файл|документ|заметк)\w*)\s+$',text[:match.start(group)],re.I)
@@ -64,7 +93,7 @@ def display_file_target(text: str, *, allow_unmarked: bool = False) -> str:
     if match and not re.search(r'\b(?:прочитай|прочти|read|выведи|покажи|show)\b', commands):
         match = None  # A quoted instruction is data.
     match = match or _INSIDE.search(text)
-    if not match:
+    if not match or (match.re is _INSIDE and quoted_file_question(text, require_marker=False)):
         return ''
     target = _literal_target(match,text)
     literal = bool(re.search(r'\.\w{1,10}$',target))
@@ -93,7 +122,7 @@ def open_file_target(text: str) -> str:
 
 
 def is_contents_question(text: str) -> bool:
-    return bool(_INSIDE.search(text))
+    return bool(_INSIDE.search(text) and not quoted_file_question(text, require_marker=False))
 
 
 def references_active_file(text: str) -> bool:

@@ -188,9 +188,16 @@ class WorkspaceTextIndex:
                 path = row['relative_path']
                 if allowed.get(path) != row['revision']:
                     continue
-                candidate = candidates.setdefault(path, {'path':path,'content':'','matched':set(),'path_matched':set()})
-                candidate['matched'].update(terms & set(row['terms'].split()))
+                candidate = candidates.setdefault(path, {'path':path,'content':'','matched':set(),'path_matched':set(),
+                                                         'passages': []})
+                matched = terms & set(row['terms'].split())
+                candidate['matched'].update(matched)
                 candidate['path_matched'].update(terms & set(row['path_terms'].split()))
+                if matched:
+                    passages = candidate['passages']
+                    passages.append((len(matched), row['start'], row['end']))
+                    passages.sort(key=lambda hit: (-hit[0], hit[1]))
+                    del passages[3:]
         output = []
         for candidate in candidates.values():
             candidate['score'] = len(candidate['matched']) + 3 * len(candidate.pop('path_matched'))

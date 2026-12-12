@@ -40,7 +40,7 @@ def has_explicit_overview_subject(question):
     """A named overview subject does not need the previous topic substituted."""
     match = re.fullmatch(r'(?:кто\s+так(?:ой|ая|ое)|что\s+(?:за|такое)|'
         r'что\s+(?:(?:ты|вы)\s+)?зна(?:ешь|ете)\s+об?|'
-        r'что\s+(?:можешь|можете)\s+рассказать\s+об?|расскажи(?:те)?\s+об?)\s+(.+?)[?!. ]*',
+        r'(?:что\s+)?(?:можешь|можете)\s+рассказать\s+об?|расскажи(?:те)?\s+об?)\s+(.+?)[?!. ]*',
         strip_dialogue_prefix(question),re.I)
     if not match:
         return False
@@ -136,6 +136,12 @@ class ConversationResolver:
         messages = normalized_history(history)
         if not messages or has_explicit_overview_subject(question):
             return ResolvedQuery(standalone_question=question, depends_on_history=False)
+        if re.fullmatch(r'(?:дай(?:те)?\s+ответ|ответь(?:те)?)\s+(?:на\s+основе|по)\s+'
+                        r'(?:загруженн|импортирован)\w*\s+(?:материал|документ)\w*[.!?]*',
+                        question.strip(), re.I):
+            previous = next((m['content'] for m in reversed(messages) if m['role'] == 'user'), '')
+            if has_explicit_overview_subject(previous) and len(previous) <= 32000:
+                return ResolvedQuery(standalone_question=previous, depends_on_history=True)
         payload = json.dumps(messages, ensure_ascii=False)
         response = get_llm_provider().structured_generate(
             profile=model,

@@ -26,12 +26,14 @@ export type WorkspaceSourceScope =
   | {kind: 'workspace'}
   | {kind: 'directory'; directory: string}
   | {kind: 'files'; files: string[]};
+export type RagAnswerMode = 'strict' | 'context';
 export type AssistantInput = {
   question: string; session_id?: string | null; chat_id?: string;
   request_id?: string;
   model: string; use_multi_agent?: boolean; workspace_id?: string | null; workspace_directory?: string;
   live_mode?: boolean;
   source_scope?: WorkspaceSourceScope | null;
+  rag_answer_mode?: RagAnswerMode;
   graph_selection?: GraphSelection;
 };
 

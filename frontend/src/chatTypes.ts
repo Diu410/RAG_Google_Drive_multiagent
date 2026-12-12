@@ -1,5 +1,5 @@
 import type {GraphSelection} from './graphTypes';
-import type {WorkspaceSourceScope} from './assistant';
+import type {RagAnswerMode, WorkspaceSourceScope} from './assistant';
 
 export type SearchResult = {
   document_id: number | string | null;
@@ -9,6 +9,7 @@ export type SearchResult = {
   score: number;
   found_by: string[];
 };
+export type RelatedPassage = {source_chunk_id: string; source: string; text: string};
 export type Verification = {
   status: string;
   confidence?: number | null;
@@ -16,8 +17,14 @@ export type Verification = {
   checked_answer?: string | null;
   answer_scope?: string | null;
   review_mode?: string | null;
-  review_details?: { native_verifier?: { enabled: boolean; experimental: boolean;
-    attempted: number; replaced: number; fallback: number; total_seconds?: number; notice: string } } | null;
+  review_details?: {
+    publication_filtered?: boolean;
+    related_passages?: RelatedPassage[];
+    draft_verification?: Pick<Verification, 'status' | 'claims'>;
+    question_coverage?: { complete: boolean; parts: { id: string; asked: string; covered: boolean }[] };
+    native_verifier?: { enabled: boolean; experimental: boolean;
+      attempted: number; replaced: number; fallback: number; total_seconds?: number; notice: string };
+  } | null;
   source_chunk_ids: string[];
   unsupported_claims: string[];
   conflicting_claims: string[];
@@ -73,6 +80,7 @@ export type Message = {
   workspace_id?: string | null;
   workspace_directory?: string;
   source_scope?: WorkspaceSourceScope | null;
+  rag_answer_mode?: RagAnswerMode;
   results?: SearchResult[];
   steps?: { draft?: string; edited?: string; enhanced?: string[] };
 };

@@ -34,6 +34,8 @@ def append_response(conn, request, response):
         messages.append(matching_user)
     matching_user.update(workspace_id=request.workspace_id,
         source_scope=request.source_scope.model_dump(mode='json') if request.source_scope else None)
+    if request.rag_answer_mode != 'strict' or 'rag_answer_mode' in matching_user:
+        matching_user['rag_answer_mode'] = request.rag_answer_mode
     if request.workspace_directory is not None:
         matching_user['workspace_directory'] = request.workspace_directory
     messages.append({'role': 'assistant', 'content': response.answer, 'timestamp': now,

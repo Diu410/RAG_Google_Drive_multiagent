@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from workspace_source_scope import WorkspaceSourceScope
 from enum import Enum
 from datetime import datetime
+from typing import Literal
 from assistant_models import Action, AssistantEvent, TaskStatus
 from settings import DEFAULT_CHAT_MODEL
 
@@ -76,6 +77,7 @@ class QueryInput(BaseModel):
     workspace_id: str | None = Field(default=None, max_length=128)
     workspace_directory: str | None = Field(default=None, max_length=500)
     source_scope: WorkspaceSourceScope | None = None
+    rag_answer_mode: Literal['strict', 'context'] = 'strict'
     live_mode: bool = Field(default=False)
     graph_selection: GraphSelection | None = None
 

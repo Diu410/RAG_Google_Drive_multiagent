@@ -286,7 +286,7 @@ def merge_verified_answers(answer, verification, candidate, recovered, sources):
             claims.append(claim)
     if not selected:
         return None
-    final = ' '.join(selected)
+    final = '\n\n'.join(selected)
     checked = verification_for_final_text(final, sources,
         VerificationResult(status='SUPPORTED', claims=claims, checked_answer=final))
     return final, checked

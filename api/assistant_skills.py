@@ -115,7 +115,7 @@ class AgentExecutor:
                 # They must not override a different, explicit step subtask.
                 for key in ('_retrieval_question', '_workspace_command_question', '_workspace_plan',
                             '_workspace_semantic_decision', '_workspace_matches', '_workspace_resolution_error',
-                            '_workspace_context_requested', '_response_budget'):
+                            '_workspace_context_requested', '_workspace_retrieval_info', '_response_budget'):
                     arguments.pop(key, None)
             arguments.update(step_arguments)
             skill = self.registry.get(step.skill)
