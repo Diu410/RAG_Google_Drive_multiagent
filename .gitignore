@@ -79,6 +79,7 @@ frontend/src-tauri/gen/
 /tests/
 /examples/
 /training/
+/experiments/
 /scripts/prepare_fortuna_colab.py
 /api/source_ledger.py
 

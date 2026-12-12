@@ -20,7 +20,8 @@ class DesktopPolicyTests(unittest.TestCase):
 
     def test_only_desktop_launch_commands_remain(self):
         root = json.loads((ROOT / 'package.json').read_text())['scripts']
-        self.assertEqual(set(root), {'desktop:dev', 'desktop:build'})
+        self.assertEqual(set(root), {'setup', 'desktop:dev', 'desktop:build'})
+        self.assertTrue(root['setup'].endswith('-File scripts/setup.ps1'))
         frontend = json.loads((ROOT / 'frontend/package.json').read_text())['scripts']
         self.assertNotIn('dev', frontend)
         self.assertNotIn('preview', frontend)

@@ -28,8 +28,12 @@ class ModelProfile:
     generation_seconds: float = 90
 
 
+_GEMMA_PATH = DATA_DIR / 'models/gemma-4-E4B_q4_0-it.gguf'
+_LEGACY_CHAT_PATH = DATA_DIR / 'models/chat.gguf'
+
 BASE_PROFILE = ModelProfile(
-    name='BALANCED', model_path=configured_path('LLAMA_MODEL_PATH', DATA_DIR / 'models/chat.gguf'),
+    name='BALANCED', model_path=configured_path('LLAMA_MODEL_PATH',
+        _LEGACY_CHAT_PATH if _LEGACY_CHAT_PATH.is_file() else _GEMMA_PATH),
     alias=os.getenv('LLAMA_MODEL_ALIAS', 'assistant'),
     context_size=int(os.getenv('LLAMA_CONTEXT_SIZE', '4096')),
     max_tokens=int(os.getenv('LLAMA_MAX_TOKENS', '2048')),
@@ -56,10 +60,10 @@ if os.getenv('LLAMA_PROFILES_FILE'):
 
 def chat_model_catalog():
     choices = [
-        ('qwen4b', 'Qwen 3.5 · 4B', DATA_DIR / 'models/chat.gguf'),
+        ('qwen4b', 'Qwen 3.5 · 4B', _LEGACY_CHAT_PATH),
         ('qwen9b', 'Qwen 3.5 · 9B', DATA_DIR / 'models/Qwen3.5-9B-Q4_K_M.gguf'),
         ('qwen9b-q3', 'Qwen 3.5 · 9B Q3', DATA_DIR / 'models/Qwen3.5-9B-Q3_K_M.gguf'),
-        ('gemma4e4b', 'Gemma 4 · E4B', DATA_DIR / 'models/gemma-4-E4B_q4_0-it.gguf'),
+        ('gemma4e4b', 'Gemma 4 · E4B', _GEMMA_PATH),
     ]
     qwen_distill = DATA_DIR / 'models/Qwen3.8-9B-Distill-Q4_K_M.gguf'
     if qwen_distill.is_file():

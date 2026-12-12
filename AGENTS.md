@@ -19,13 +19,19 @@ localStorage, переменные `KONTUR_*` и имя backend сохранен
 Backend в dev хранит данные в `api/`, установленный desktop — в
 `%LOCALAPPDATA%\local.kontur.rag`; `KONTUR_DATA_DIR` задаётся до запуска.
 
-Из корня PowerShell с существующей `.venv` (Python 3.12+):
+Из корня PowerShell на Windows x64, после установки системных зависимостей:
 
 ```powershell
+npm run setup
 npm run desktop:dev
 npm run desktop:build
 ```
 
+`setup` создаёт `.venv` с Python 3.12, ставит frontend из lock-файла и
+загружает llama.cpp b11060, Gemma 4 E4B Q4_0 и Nomic Embed Text v1.5 F16 с
+проверкой SHA-256. По умолчанию CPU, для первой установки CUDA 12.4 есть
+`npm run setup -- -Runtime cuda`. `-DependenciesOnly` пропускает внешние
+артефакты. Существующие модели, runtime и `.env` сохраняются.
 Tauri сам запускает backend на свободном loopback-порту и завершает свои процессы.
 Команд `backend:dev`, `frontend:dev`, `preview` нет. `desktop:ui` во frontend —
 внутренний Vite. Для сборки нужны Rust/MSVC, C++ Build Tools, Windows SDK/WebView2.
@@ -36,10 +42,13 @@ README — самостоятельная инструкция установк�
 В Git остаются рабочие `api/` (кроме `source_ledger.py`), `checks/`, `frontend/`,
 скрипты, конфигурация, lock-файлы, README, AGENTS и CI.
 `api/agent_skills/` — рабочие ресурсы, не удалять как документацию.
-`docs/`, `tests/`, `examples/`, `training/`, `api/source_ledger.py` и
+`docs/`, `tests/`, `examples/`, `training/`, `experiments/`, `api/source_ledger.py` и
 `scripts/prepare_fortuna_colab.py` локальны и игнорируются. В свежем клоне их нет;
 не возвращать в Git без просьбы. CI запускает secret scan, compileall,
 переносимые unittest из `checks/` и frontend build; не полный локальный набор.
+Скрипты сравнения Nemotron/OmniCoder и MACaQ, их проверки и описание MACaQ
+сохранены в `docs/local-experiments/` в прежней раскладке. Для исторического
+запуска используйте отдельное дерево прежней версии с локальными данными.
 
 После согласованной очистки 2 ноября 2026 года локальная история оценок сведена
 к **`.user-evaluation/SUMMARY.md`, `manifest.json`, `evidence.zip`**.
@@ -61,8 +70,8 @@ wiki-источники CC BY-SA, XNLI upstream CC BY-NC, RCB/TERRa MIT: не с
 Готовый 492 — 38/48 development и 62/72 diagnostic; безопасность замены не доказана.
 
 Удалены воспроизводимые target/sidecar/runtime-копии и отдельная offline CUDA-venv.
-Первая desktop-dev сборка заново компилирует Rust. Для installer сначала
-`npm --prefix frontend run desktop:prepare`; рабочий runtime — `runtime/llama/`.
+Первая desktop-dev сборка заново компилирует Rust. `npm run desktop:build`
+готовит sidecar и упаковывает рабочий runtime из `runtime/llama/`.
 Рабочие модели, `.venv`, node_modules, история, SQLite/Chroma и секреты сохранены.
 Подробности локально: `docs/cleanup-plan-2026-11-02.md`, `.user-evaluation/SUMMARY.md`,
 `.training-output/README.md`, `docs/git-source-layout.md`.
@@ -252,29 +261,14 @@ wiki-источники CC BY-SA, XNLI upstream CC BY-NC, RCB/TERRa MIT: не с
 
 - Выбор установленных Qwen 4B/9B Q3/Q4 и Gemma в UI отделён от профиля. Активна
   одна chat-модель; смена только своего сервера вне задач, embeddings не трогает.
-  Сохранение `DATA_DIR/chat-model-selection.json`; без него исходная конфигурация.
+  Сохранение `DATA_DIR/chat-model-selection.json`. Без сохранённого выбора
+  применяется `LLAMA_MODEL_PATH`, затем установленная `models/chat.gguf`, затем
+  стандартный путь Gemma 4. Для новой установки рекомендуем Gemma 4 E4B Q4_0.
   Tokenizer кеширует только реальные результаты сервера; byte fallback не
   отключает повтор после загрузки. JSON/no-thinking и обычный текст имеют разные
   шаблоны: нельзя включать reasoning-транспорт в обычном ответе.
-  Nemotron/OmniCoder удалены из каталога и локальные веса удалены по просьбе
-  пользователя; исторические отчёты и инструменты воспроизведения сохранены.
-  `scripts/install_comparison_models.py` — только исторический явный reinstall
-  этих весов с SHA-256/range/lock, не установка текущей конфигурации.
-  `scripts/compare_pipeline_models.py` последовательно запускает существующие
-  локальные complex/repository benchmark на копиях и отдельных SQLite/Chroma;
-  `scripts/report_pipeline_models.py` собирает таблицы и отдельную ручную оценку.
-  Нужны локальные `tests/` и `examples/`; результаты приватны в `.user-evaluation/`.
-  Один повтор и автоматические критерии не доказывают безопасность замены модели.
-  Методика: `docs/model-comparison-20261114.md`.
-- MACaQ Qwen3-4B IQ4_XS — отдельный подготовительный эксперимент, не UI-модель:
-  готовые веса не найдены. `scripts/macaq_experiment.py` печатает планы подготовки
-  и последовательного сравнения с Q4_K_M из того же F16; validate проверяет
-  официальный completion/метод/кодек/Hadamard-64 и SHA/размер по `.recipe.json`,
-  не подлинность издателя или архитектуру. Обычная IQ4_XS/PreSINQ/MACaQ-R не замены.
-  Полный MACaQ требует bundled runtime Huawei в отдельном окружении, без замены
-  рабочего `runtime/llama`/выбора/embeddings. Подготовка и ограничения 6 ГБ VRAM /
-  16 ГБ RAM, Linux/WSL2 и отсутствие измерений: `experiments/MACAQ.md` (в Git).
-  HTTP/JSON/tokenizer/full-pipeline-интеграция ещё не проверена; автозагрузки нет.
+  Исторические результаты по Nemotron/OmniCoder и план MACaQ описаны в локальных
+  `docs/model-comparison-20261114.md` и `docs/local-experiments/experiments/MACAQ.md`.
 - CPU-shadow 492 выключен: отдельный CPU worker, очередь 8, окно 1024, без обрезки,
   не меняет ответ/основную оценку; журнал до 10 МиБ без текста источников.
   Torch/Transformers/PEFT и веса отдельно, не installer; FP32 требует несколько ГБ.
@@ -326,7 +320,7 @@ wiki-источники CC BY-SA, XNLI upstream CC BY-NC, RCB/TERRa MIT: не с
 | Политика/ревизии | `file_policy.py`, `file_revision.py`, `extraction_limits.py` |
 | Runtime/бюджеты/выбор модели | `llm_contract.py`, `model_runtime.py`, `llama_provider.py`, `llama_process.py`, `embedding_provider.py`, `chat_model_selection.py`, `model_profiles.py`, `prompt_budget.py`, `response_budget.py` |
 | 492 эксперименты | `verifier_native.py`, `verifier_shadow.py`, `evidence_verifier_worker.py`; `scripts/*verifier*.py`, `api/requirements-verifier-shadow.txt` |
-| MACaQ эксперимент | `scripts/macaq_experiment.py`, `experiments/MACAQ.md`, `checks/test_macaq_experiment.py` |
+| Установка зависимостей и моделей | `scripts/setup.ps1`, `scripts/setup_local_assets.py` |
 | Настройки/голос | `settings.py`, `api/.env.example`, `whisper_utils.py`, `tts_provider.py` |
 | UI | `frontend/src/App.tsx`, `api.ts`, `assistant.ts`, `useChats.ts`, `chatTypes.ts`, `useModelStatus.ts`, `answerVersions.ts`, `SafeMarkdown.tsx`, `WorkspaceSources.tsx`, `WorkspaceIndexDetails.tsx`, `RepositoryTaskDetails.tsx` |
 | Карта документов | `frontend/src/GraphExplorer.tsx`, `GraphViewer.tsx`, `graphLayout.ts` |
